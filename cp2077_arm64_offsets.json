@@ -1,0 +1,20 @@
+{
+  "uuid": "2646BB61-7EAA-38DA-953B-95DEBEFAD5C4",
+  "binary_path": "~/Library/Application Support/Steam/steamapps/common/Cyberpunk 2077/Cyberpunk2077.app/Contents/MacOS/Cyberpunk2077",
+  "notes": "Verified ARM64 RVAs + 16-byte prologue guards for Cyberpunk 2077 macOS Steam build (UUID 2646BB61-7EAA-38DA-953B-95DEBEFAD5C4). Requires one-time ./scripts/launch_cp2077.sh --prepare-sign (adds allow-jit while keeping SIP ON).",
+  "look_turn_rva": "0x2829FCC",
+  "look_turn_prologue": ["0xD10583FF", "0x6D0C3BEF", "0x6D0D33ED", "0x6D0E2BEB"],
+  "set_frame_camera_rva": "0x522DBC0",
+  "set_frame_camera_prologue": ["0xD10103FF", "0xA9024FF4", "0xA9037BFD", "0x9100C3FD"],
+  "plane_cameras_rva": "0x43E1414",
+  "plane_cameras_prologue": ["0x6DB63BEF", "0x6D0133ED", "0x6D022BEB", "0x6D0323E9"],
+  "camera_update_rva": "0x522ADD4",
+  "camera_update_prologue": ["0xD105C3FF", "0xA9136FFC", "0xA91457F6", "0xA9154FF4"],
+  "arm64_offsets": {
+    "frame_eye_offset": "0x330",
+    "frame_quat_offset": "0x340",
+    "plane_base_offset": "0xD0",
+    "plane_stride": "0x3A0",
+    "weapon_plane_offset": "0x810"
+  }
+}

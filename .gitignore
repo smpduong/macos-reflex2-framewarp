@@ -1,0 +1,7 @@
+build/
+test_results/
+*.log
+.DS_Store
+*.orig_backup
+__pycache__/
+*.pyc

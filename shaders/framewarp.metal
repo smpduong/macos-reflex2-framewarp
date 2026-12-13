@@ -1,0 +1,515 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// ============================================================================
+// macOS Reflex 2 Frame Warp — Clean-Room Metal Compute Pipeline
+//
+// Matrix convention (column-major, column vectors):
+//   clip = viewToClip * worldToView * worldPos
+//   to_drawn   = VP_rendered * inverse(VP_target)   (target clip -> rendered clip)
+//   from_drawn = VP_target   * inverse(VP_rendered) (rendered clip -> target clip)
+//   to_prev    = VP_prev     * inverse(VP_target)   (target clip -> prev clip)
+// ============================================================================
+
+struct WarpMatrices {
+    float4x4 to_drawn;
+    float4x4 from_drawn;
+    float4x4 to_prev;
+};
+
+struct WarpParams {
+    uint2    size;            // colour / output resolution
+    uint2    depth_size;      // depth texture resolution
+    float    depth_inverted;  // 1.0 = reversed-Z (near=1, far=0), 0.0 = standard-Z
+    float    near_plane;
+    float    viewmodel_z;     // depth threshold for no-warp viewmodel mask (0 = disabled)
+    float    pure_rotation;   // 1.0 if camera translation < 1e-4m
+    float    edge_blur;       // 0.0 = off, >0 = smear strength
+    uint     hud_mode;        // 0=none, 1=separate RGBA UI (straight), 2=separate premul UI, 3=composited (backbuffer+hudless+cover)
+    uint     has_prev_frame;  // 1 if prevColorTexture & to_prev are valid
+    uint     has_viewmodel;   // 1 if noWarpMask is active
+    uint     debug_black;     // 1 = draw pure black where nothing warped (disocclusions/edges)
+    uint     _pad0;
+    uint     _pad1;
+    uint     _pad2;
+};
+
+// Monotonic depth key where CLOSER always maps to LARGER uint32 (0 = empty sentinel).
+inline uint encode_depth_key(float z, float depth_inverted) {
+    float c = clamp(depth_inverted > 0.5f ? z : (1.0f - z), 0.0f, 1.0f);
+    // Reserve 0 for empty; add 1 to any valid depth bit pattern (safe since max float 1.0 = 0x3F800000).
+    return as_type<uint>(c) + 1u;
+}
+
+inline float decode_depth_key(uint key, float depth_inverted) {
+    float c = as_type<float>(key - 1u);
+    return depth_inverted > 0.5f ? c : (1.0f - c);
+}
+
+inline float2 pixel_to_ndc(float2 p, float2 size) {
+    return float2((p.x / size.x) * 2.0f - 1.0f, 1.0f - (p.y / size.y) * 2.0f);
+}
+
+inline float2 ndc_to_uv(float2 ndc) {
+    return float2(ndc.x * 0.5f + 0.5f, 0.5f - ndc.y * 0.5f);
+}
+
+inline float sample_depth_at_uv(texture2d<float, access::sample> depth_tex, float2 uv) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::nearest);
+    return depth_tex.sample(s, uv).r;
+}
+
+// ============================================================================
+// Pass 0: Viewmodel Near-Depth Mask (ports MASK_SOURCE)
+// Uses sample() so Depth32Float_Stencil8 (fmt=260), Depth32Float, and R32Float all work identically.
+// ============================================================================
+kernel void fw_mask_viewmodel(
+    texture2d<float, access::sample> depth_tex [[texture(0)]],
+    texture2d<float, access::write>  mask_tex  [[texture(1)]],
+    constant WarpParams&             params    [[buffer(0)]],
+    uint2                            gid       [[thread_position_in_grid]])
+{
+    if (gid.x >= params.depth_size.x || gid.y >= params.depth_size.y) return;
+    float2 uv = (float2(gid) + 0.5f) / float2(params.depth_size);
+    float d   = sample_depth_at_uv(depth_tex, uv);
+    bool held = false;
+    if (params.viewmodel_z > 0.0f) {
+        held = (params.depth_inverted > 0.5f) ? (d > params.viewmodel_z) : (d < params.viewmodel_z);
+    }
+    mask_tex.write(float4(held ? 1.0f : 0.0f, 0.0f, 0.0f, 1.0f), gid);
+}
+
+// ============================================================================
+// Pass 1: Clear 64-bit Atomic Warp Field
+// ============================================================================
+kernel void fw_clear_warpfield(
+    device ulong*        warp_field [[buffer(0)]],
+    constant WarpParams& params     [[buffer(1)]],
+    uint2                gid        [[thread_position_in_grid]])
+{
+    if (gid.x >= params.size.x || gid.y >= params.size.y) return;
+    warp_field[gid.y * params.size.x + gid.x] = 0ul;
+}
+
+// ============================================================================
+// Pass 2: Z-Buffered Forward Warp-Field Splat
+// Scatters each non-masked source pixel into target space with atomic closest-depth.
+// ============================================================================
+kernel void fw_splat_forward(
+    texture2d<float, access::sample> depth_tex  [[texture(0)]],
+    texture2d<float, access::sample> mask_tex   [[texture(1)]],
+    device atomic_ulong*             warp_field [[buffer(0)]],
+    constant WarpMatrices&           mats       [[buffer(1)]],
+    constant WarpParams&             params     [[buffer(2)]],
+    uint2                            gid        [[thread_position_in_grid]])
+{
+    if (gid.x >= params.size.x || gid.y >= params.size.y) return;
+
+    float2 fsize = float2(params.size);
+    float2 uv    = (float2(gid) + 0.5f) / fsize;
+
+    if (params.has_viewmodel != 0u) {
+        constexpr sampler ms(coord::normalized, address::clamp_to_edge, filter::nearest);
+        if (mask_tex.sample(ms, uv).r > 0.5f) {
+            return; // Exclude viewmodel from world splat so background behind it is cleanly exposed.
+        }
+    }
+
+    float s_depth = sample_depth_at_uv(depth_tex, uv);
+    float2 s_ndc  = pixel_to_ndc(float2(gid) + 0.5f, fsize);
+    float4 t_clip = mats.from_drawn * float4(s_ndc, s_depth, 1.0f);
+    if (t_clip.w <= 1e-6f) return;
+
+    float3 t_ndc = t_clip.xyz / t_clip.w;
+    if (t_ndc.x < -1.0f || t_ndc.x > 1.0f || t_ndc.y < -1.0f || t_ndc.y > 1.0f) return;
+
+    float2 t_px = ndc_to_uv(t_ndc.xy) * fsize;
+    int2   ti   = int2(floor(t_px));
+    if (ti.x < 0 || ti.y < 0 || ti.x >= int(params.size.x) || ti.y >= int(params.size.y)) return;
+
+    uint d_key   = encode_depth_key(t_ndc.z, params.depth_inverted);
+    ulong packed = (ulong(d_key) << 32) | (ulong(gid.y & 0xFFFFu) << 16) | ulong(gid.x & 0xFFFFu);
+    uint idx     = uint(ti.y) * params.size.x + uint(ti.x);
+    atomic_max_explicit(&warp_field[idx], packed, memory_order_relaxed);
+}
+
+// ============================================================================
+// Pass 3: Hybrid Forward-Guided Backward Resolve + Disocclusion Inpainting
+// ============================================================================
+constant int2 kSearchDirs[8] = {
+    int2( 1,  0), int2(-1,  0), int2( 0,  1), int2( 0, -1),
+    int2( 1,  1), int2(-1,  1), int2( 1, -1), int2(-1, -1)
+};
+
+kernel void fw_resolve_and_inpaint(
+    texture2d<float, access::sample> colour_tex   [[texture(0)]],
+    texture2d<float, access::sample> depth_tex    [[texture(1)]],
+    texture2d<float, access::sample> prev_tex     [[texture(2)]],
+    texture2d<float, access::sample> mask_tex     [[texture(3)]],
+    texture2d<float, access::write>  out_tex      [[texture(4)]],
+    texture2d<float, access::write>  hole_tex     [[texture(5)]],
+    const device ulong*              warp_field   [[buffer(0)]],
+    constant WarpMatrices&           mats         [[buffer(1)]],
+    constant WarpParams&             params       [[buffer(2)]],
+    uint2                            gid          [[thread_position_in_grid]])
+{
+    if (gid.x >= params.size.x || gid.y >= params.size.y) return;
+
+    constexpr sampler lin(coord::normalized, address::clamp_to_edge, filter::linear);
+    constexpr sampler nst(coord::normalized, address::clamp_to_edge, filter::nearest);
+
+    float2 fsize = float2(params.size);
+    float2 p     = float2(gid) + 0.5f;
+    float2 t_ndc = pixel_to_ndc(p, fsize);
+    uint   idx   = gid.y * params.size.x + gid.x;
+
+    // Fast exact homography path for pure camera rotation (no translation parallax).
+    // Even with pure rotation, if a pixel back-projects onto an excluded viewmodel, it is a hole!
+    if (params.pure_rotation > 0.5f) {
+        float far_z   = (params.depth_inverted > 0.5f) ? 0.001f : 0.999f;
+        float4 s_clip = mats.to_drawn * float4(t_ndc, far_z, 1.0f);
+        if (s_clip.w > 1e-6f) {
+            float2 s_ndc = s_clip.xy / s_clip.w;
+            if (abs(s_ndc.x) <= 1.0f && abs(s_ndc.y) <= 1.0f) {
+                float2 s_uv = ndc_to_uv(s_ndc);
+                bool hit_vm = (params.has_viewmodel != 0u) && (mask_tex.sample(nst, s_uv).r > 0.5f);
+                if (!hit_vm) {
+                    float4 c = colour_tex.sample(lin, s_uv);
+                    out_tex.write(c, gid);
+                    hole_tex.write(float4(0.0f), gid);
+                    return;
+                }
+            } else {
+                // Outside rendered screen frustum (edge strip uncovered by rotation)
+                if (params.debug_black != 0u) {
+                    out_tex.write(float4(0.0f, 0.0f, 0.0f, 1.0f), gid);
+                    hole_tex.write(float4(1.0f), gid);
+                    return;
+                }
+                // Try temporal history first if available
+                if (params.has_prev_frame != 0u) {
+                    float4 p_clip = mats.to_prev * float4(t_ndc, far_z, 1.0f);
+                    if (p_clip.w > 1e-6f) {
+                        float2 p_ndc = p_clip.xy / p_clip.w;
+                        if (abs(p_ndc.x) <= 1.0f && abs(p_ndc.y) <= 1.0f) {
+                            float2 p_uv = ndc_to_uv(p_ndc);
+                            out_tex.write(prev_tex.sample(lin, p_uv), gid);
+                            hole_tex.write(float4(0.5f), gid);
+                            return;
+                        }
+                    }
+                }
+                // Clean edge-clamped fill (no mirrored reflection, which creates ghosted double objects at screen edges!)
+                float2 raw_uv  = ndc_to_uv(s_ndc);
+                float2 clmp_uv = clamp(raw_uv, float2(0.5f) / fsize, 1.0f - float2(0.5f) / fsize);
+                out_tex.write(colour_tex.sample(lin, clmp_uv), gid);
+                hole_tex.write(float4(1.0f), gid);
+                return;
+            }
+        }
+    }
+
+    // General 3D depth-reprojection path (translation / parallax / 3rd-person orbit / viewmodel holes)
+    ulong entry = warp_field[idx];
+    uint  best_key = uint(entry >> 32);
+
+    // Check 3x3 neighborhood for 1-pixel magnification micro-cracks vs real holes
+    bool resolved = (best_key != 0u);
+    float target_z = 0.0f;
+
+    if (resolved) {
+        target_z = decode_depth_key(best_key, params.depth_inverted);
+    } else {
+        // Gather 3x3 neighborhood depth keys to detect 1px cracks on continuous surfaces
+        uint n_min = 0xFFFFFFFFu;
+        uint n_max = 0u;
+        uint n_count = 0u;
+        float z_sum = 0.0f;
+        int w = int(params.size.x);
+        int h = int(params.size.y);
+        for (int dy = -1; dy <= 1; ++dy) {
+            int ny = int(gid.y) + dy;
+            if (ny < 0 || ny >= h) continue;
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                int nx = int(gid.x) + dx;
+                if (nx < 0 || nx >= w) continue;
+                uint nk = uint(warp_field[uint(ny) * params.size.x + uint(nx)] >> 32);
+                if (nk != 0u) {
+                    n_min = min(n_min, nk);
+                    n_max = max(n_max, nk);
+                    z_sum += decode_depth_key(nk, params.depth_inverted);
+                    n_count++;
+                }
+            }
+        }
+        // If surrounded by >= 3 valid neighbors with tight depth agreement, it's a surface crack, not a hole
+        if (n_count >= 3u) {
+            float z_near = decode_depth_key(n_max, params.depth_inverted);
+            float z_far  = decode_depth_key(n_min, params.depth_inverted);
+            if (abs(z_near - z_far) < max(0.015f, max(z_near, z_far) * 0.08f)) {
+                target_z = z_sum / float(n_count);
+                resolved = true;
+            }
+        }
+    }
+
+    if (resolved) {
+        float4 s_clip = mats.to_drawn * float4(t_ndc, target_z, 1.0f);
+        if (s_clip.w > 1e-6f) {
+            float2 s_ndc = s_clip.xy / s_clip.w;
+            if (abs(s_ndc.x) <= 1.0f && abs(s_ndc.y) <= 1.0f) {
+                float2 s_uv = ndc_to_uv(s_ndc);
+                bool hit_vm = (params.has_viewmodel != 0u) && (mask_tex.sample(nst, s_uv).r > 0.5f);
+                if (!hit_vm) {
+                    out_tex.write(colour_tex.sample(lin, s_uv), gid);
+                    hole_tex.write(float4(0.0f), gid);
+                    return;
+                }
+            }
+        }
+    }
+
+    // ---- True Disocclusion Hole or Screen-Edge Strip ----
+    if (params.debug_black != 0u) {
+        out_tex.write(float4(0.0f, 0.0f, 0.0f, 1.0f), gid);
+        hole_tex.write(float4(1.0f), gid);
+        return;
+    }
+
+    // Estimate farthest (background) depth around the hole by searching radially in 8 directions.
+    // Biasing strictly toward farther depth prevents foreground objects from bleeding into holes!
+    uint   farthest_key = 0xFFFFFFFFu;
+    float3 accum_rgb    = float3(0.0f);
+    float  accum_w      = 0.0f;
+    int    w            = int(params.size.x);
+    int    h            = int(params.size.y);
+
+    // Collect candidate border hits in 8 rays
+    uint   hit_keys[8];
+    float3 hit_cols[8];
+    float  hit_dist[8];
+    int    hits = 0;
+
+    for (int d = 0; d < 8; ++d) {
+        for (int step = 1; step <= 24; ++step) {
+            int r = (step <= 8) ? step : (8 + (step - 8) * 3);
+            int2 q = int2(gid) + kSearchDirs[d] * r;
+            if (q.x < 0 || q.y < 0 || q.x >= w || q.y >= h) break;
+            ulong e = warp_field[uint(q.y) * params.size.x + uint(q.x)];
+            uint  k = uint(e >> 32);
+            if (k != 0u) {
+                uint sx = uint(e & 0xFFFFul);
+                uint sy = uint((e >> 16) & 0xFFFFul);
+                float2 suv = (float2(sx, sy) + 0.5f) / fsize;
+                hit_keys[hits] = k;
+                hit_cols[hits] = colour_tex.sample(lin, suv).rgb;
+                hit_dist[hits] = float(r);
+                farthest_key   = min(farthest_key, k);
+                hits++;
+                break;
+            }
+        }
+    }
+
+    // Attempt temporal history reprojection using the estimated background depth first!
+    if (params.has_prev_frame != 0u && hits > 0) {
+        float bg_z    = decode_depth_key(farthest_key, params.depth_inverted);
+        float4 p_clip = mats.to_prev * float4(t_ndc, bg_z, 1.0f);
+        if (p_clip.w > 1e-6f) {
+            float2 p_ndc = p_clip.xy / p_clip.w;
+            if (abs(p_ndc.x) <= 1.0f && abs(p_ndc.y) <= 1.0f) {
+                float2 p_uv = ndc_to_uv(p_ndc);
+                out_tex.write(prev_tex.sample(lin, p_uv), gid);
+                hole_tex.write(float4(0.5f), gid);
+                return;
+            }
+        }
+    }
+
+    if (hits > 0) {
+        float bg_z = decode_depth_key(farthest_key, params.depth_inverted);
+        for (int i = 0; i < hits; ++i) {
+            float zi = decode_depth_key(hit_keys[i], params.depth_inverted);
+            // Strongly penalize foreground samples closer than the background depth
+            float dz = abs(zi - bg_z);
+            float depth_w = exp(-dz * 120.0f);
+            float dist_w  = 1.0f / (hit_dist[i] + 1.0f);
+            float weight  = (depth_w + 0.02f) * dist_w;
+            accum_rgb += hit_cols[i] * weight;
+            accum_w   += weight;
+        }
+        out_tex.write(float4(accum_rgb / max(accum_w, 1e-5f), 1.0f), gid);
+        hole_tex.write(float4(1.0f), gid);
+        return;
+    }
+
+    // Fallback for far outside frustum (wide Zoom Out or massive flick): clamp far-plane reprojection
+    float far_z   = (params.depth_inverted > 0.5f) ? 0.001f : 0.999f;
+    float4 s_clip = mats.to_drawn * float4(t_ndc, far_z, 1.0f);
+    float2 s_ndc  = (s_clip.w > 1e-6f) ? (s_clip.xy / s_clip.w) : (t_ndc * 4.0f);
+    float2 suv    = clamp(ndc_to_uv(s_ndc), float2(0.5f) / fsize, 1.0f - float2(0.5f) / fsize);
+    out_tex.write(colour_tex.sample(lin, suv), gid);
+    hole_tex.write(float4(1.0f), gid);
+}
+
+// ============================================================================
+// Pass 4: Hole-Only Softening + Optional Edge Blur (ports SMEAR_SOURCE)
+// ============================================================================
+kernel void fw_edge_and_hole_refine(
+    texture2d<float, access::sample> in_tex    [[texture(0)]],
+    texture2d<float, access::sample> hole_tex  [[texture(1)]],
+    texture2d<float, access::sample> cover_tex [[texture(2)]],
+    texture2d<float, access::write>  out_tex   [[texture(3)]],
+    constant WarpMatrices&           mats      [[buffer(0)]],
+    constant WarpParams&             params    [[buffer(1)]],
+    uint2                            gid       [[thread_position_in_grid]])
+{
+    if (gid.x >= params.size.x || gid.y >= params.size.y) return;
+
+    constexpr sampler lin(coord::normalized, address::clamp_to_edge, filter::linear);
+    constexpr sampler nst(coord::normalized, address::clamp_to_edge, filter::nearest);
+
+    float2 fsize = float2(params.size);
+    float2 at    = float2(gid) + 0.5f;
+    float2 uv    = at / fsize;
+
+    float4 here  = in_tex.sample(nst, uv);
+    float  hole  = hole_tex.sample(nst, uv).r;
+
+    if (params.debug_black != 0u) {
+        out_tex.write(here, gid);
+        return;
+    }
+
+    // 1. Light hole-only feathering (only touches inpainted interior holes, never crisp valid pixels)
+    float3 rgb = here.rgb;
+    if (hole > 0.75f && params.edge_blur <= 0.001f) {
+        float3 sum = rgb * 2.0f;
+        float  w   = 2.0f;
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                float2 q_uv = (at + float2(dx, dy) * 2.0f) / fsize;
+                sum += in_tex.sample(lin, q_uv).rgb;
+                w   += 1.0f;
+            }
+        }
+        rgb = sum / w;
+    }
+
+    // 2. Optional directional edge blur (direct port of chasmlol's SMEAR_SOURCE)
+    if (params.edge_blur > 0.001f) {
+        float2 ndc  = pixel_to_ndc(at, fsize);
+        float far_z = (params.depth_inverted > 0.5f) ? 0.001f : 0.999f;
+        float4 from = mats.to_drawn * float4(ndc, far_z, 1.0f);
+        float2 came = (from.w > 1e-6f) ? (from.xy / from.w) : (ndc * 4.0f);
+        float2 moved = float2(came.x - ndc.x, ndc.y - came.y) * fsize * 0.5f;
+        float  shift = length(moved);
+        float  over  = max((abs(came.x) - 1.0f) * fsize.x, (abs(came.y) - 1.0f) * fsize.y) * 0.5f;
+        // Tight feather band (<=8px) so crisp valid interior pixels are NEVER blurred!
+        float  soft  = clamp(shift * 0.04f, 2.0f, 8.0f);
+        float  covered = (params.hud_mode == 3u) ? cover_tex.sample(nst, uv).a : 0.0f;
+        float  made_up = smoothstep(-soft, soft, over) * (1.0f - covered);
+
+        if (made_up > 0.001f && shift >= 0.5f) {
+            float2 inward = -moved / shift;
+            float  reach  = min(max(shift, over) * (0.35f + params.edge_blur * 0.65f), 140.0f);
+            float  noise  = fract(52.9829189f * fract(dot(at, float2(0.06711056f, 0.00583715f))));
+            float3 sum    = float3(0.0f);
+            float  weight = 0.0f;
+            for (int i = 0; i < 16; ++i) {
+                float2 p_s = at + inward * reach * ((float(i) + noise) / 16.0f * 1.5f - 0.5f);
+                float2 q_uv = clamp(p_s / fsize, float2(0.0f), float2(1.0f));
+                float  cw = 1.0f - ((params.hud_mode == 3u) ? cover_tex.sample(nst, q_uv).a : 0.0f);
+                sum    += in_tex.sample(lin, q_uv).rgb * cw;
+                weight += cw;
+            }
+            float3 smear = (weight > 0.01f) ? (sum / weight) : rgb;
+            rgb = mix(rgb, smear, made_up);
+        }
+    }
+
+    out_tex.write(float4(rgb, here.a), gid);
+}
+
+// ============================================================================
+// Pass 5: HUD Cover Extraction (HDR-safe port of COVER_SOURCE)
+// ============================================================================
+kernel void fw_hud_cover(
+    texture2d<float, access::read>  shown_tex [[texture(0)]],
+    texture2d<float, access::read>  scene_tex [[texture(1)]],
+    texture2d<float, access::write> cover_tex [[texture(2)]],
+    uint2                           gid       [[thread_position_in_grid]])
+{
+    if (gid.x >= cover_tex.get_width() || gid.y >= cover_tex.get_height()) return;
+    // Soft-compress HDR RGBA16Float into [0,1) before diffing so bright neon highlights don't falsely clip
+    float3 sb = max(shown_tex.read(gid).rgb, 0.0f);
+    float3 sh = max(scene_tex.read(gid).rgb, 0.0f);
+    float3 b  = sb / (1.0f + sb);
+    float3 h  = sh / (1.0f + sh);
+    float3 lit    = (b - h) / max(1.0f - h, 1.0f / 255.0f);
+    float3 dimmed = (h - b) / max(h, 1.0f / 255.0f);
+    float3 each   = max(lit, dimmed);
+    float3 apart  = abs(b - h);
+    float  gap    = max(apart.r, max(apart.g, apart.b));
+    float  a      = saturate(max(each.r, max(each.g, each.b))) * smoothstep(6.0f / 255.0f, 16.0f / 255.0f, gap);
+    cover_tex.write(float4(0.0f, 0.0f, 0.0f, a), gid);
+}
+
+// ============================================================================
+// Pass 6: Final Composite (Viewmodel Restoration + HUD Preservation)
+// ============================================================================
+kernel void fw_composite_final(
+    texture2d<float, access::read>   warped_tex     [[texture(0)]],
+    texture2d<float, access::read>   orig_colour    [[texture(1)]],
+    texture2d<float, access::sample> mask_tex       [[texture(2)]],
+    texture2d<float, access::read>   ui_or_backbuf  [[texture(3)]],
+    texture2d<float, access::read>   cover_tex      [[texture(4)]],
+    texture2d<float, access::write>  final_tex      [[texture(5)]],
+    constant WarpParams&             params         [[buffer(0)]],
+    uint2                            gid            [[thread_position_in_grid]])
+{
+    if (gid.x >= params.size.x || gid.y >= params.size.y) return;
+
+    float4 warped = warped_tex.read(gid);
+    float3 rgb    = warped.rgb;
+
+    // Restore unwarped first-person viewmodel (hands/weapon) if enabled
+    if (params.has_viewmodel != 0u) {
+        constexpr sampler nst(coord::normalized, address::clamp_to_edge, filter::nearest);
+        float2 uv = (float2(gid) + 0.5f) / float2(params.size);
+        if (mask_tex.sample(nst, uv).r > 0.5f) {
+            rgb = orig_colour.read(gid).rgb;
+        }
+    }
+
+    // Apply unwarped HUD
+    if (params.hud_mode == 1u) {
+        // Straight-alpha separate UI texture (e.g. MetalFX uiTexture with isUITextureComposited = NO)
+        float4 ui = ui_or_backbuf.read(gid);
+        rgb = mix(rgb, ui.rgb, saturate(ui.a));
+    } else if (params.hud_mode == 2u) {
+        // Premultiplied-alpha separate UI texture
+        float4 ui = ui_or_backbuf.read(gid);
+        rgb = saturate(ui.rgb + rgb * (1.0f - saturate(ui.a)));
+    } else if (params.hud_mode == 3u) {
+        // Composited backbuffer + hudless + cover (HDR-safe port of LAST_SOURCE)
+        float3 with_hud    = ui_or_backbuf.read(gid).rgb;
+        float3 without_hud = orig_colour.read(gid).rgb;
+        float  cover       = cover_tex.read(gid).a;
+        if (params.debug_black != 0u) {
+            // Under Black Disocclusion Debug: keep black areas pure black, only composite crisp HUD on top!
+            rgb = mix(rgb, with_hud, cover);
+        } else {
+            // Gate the additive HUD residual strictly to pixels where HUD cover > 0!
+            // Where cover == 0 (pure 3D world), output pure warped `rgb` so any tiny post-process,
+            // film grain, or exposure delta between backbuf and hudless NEVER ghosts the 3D world!
+            float3 hud_comp = max(with_hud + (1.0f - cover) * (rgb - without_hud), 0.0f);
+            float  hud_mask = smoothstep(0.0f, 0.06f, cover);
+            rgb = mix(rgb, hud_comp, hud_mask);
+        }
+    }
+
+    final_tex.write(float4(rgb, 1.0f), gid);
+}

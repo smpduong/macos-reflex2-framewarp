@@ -44,13 +44,13 @@ fi
 
 case "$1" in
     1|baseline)
-        echo "[Bundle 1: baseline] HUD Pinning ON + CGEvent(Accel) + 2 Drawables + Delay 0ms"
+        echo "[Bundle 1: baseline] Separate UI Mask HUD Pin + CGEvent(Accel) + 2 Drawables + Delay 0ms + Crisp Edges"
         export FRAMEWARP_DIAG_LOG="$OUT_DIR/01_baseline.log"
         export FRAMEWARP_HUD_PRESERVE=1
         export FRAMEWARP_LOW_LATENCY=1
         export FRAMEWARP_MATCH_ACCEL=1
         export FRAMEWARP_INPUT_DELAY=0
-        export FRAMEWARP_EDGE_BLUR=0.35
+        export FRAMEWARP_EDGE_BLUR=0.0
         export FRAMEWARP_DISABLE_PHASE4=1
         exec "$ROOT_DIR/scripts/launch_cp2077.sh"
         ;;
@@ -62,7 +62,7 @@ case "$1" in
         export FRAMEWARP_LOW_LATENCY=1
         export FRAMEWARP_MATCH_ACCEL=1
         export FRAMEWARP_INPUT_DELAY=15
-        export FRAMEWARP_EDGE_BLUR=0.35
+        export FRAMEWARP_EDGE_BLUR=0.0
         export FRAMEWARP_DISABLE_PHASE4=1
         exec "$ROOT_DIR/scripts/launch_cp2077.sh"
         ;;
@@ -92,14 +92,14 @@ case "$1" in
         ;;
 
     5|phase4-ahead)
-        echo "[Bundle 5: phase4-ahead] Phase 4 ARM64 Draw Ahead (0.35 zero-bounce) + Separate UI Mask HUD Pin"
+        echo "[Bundle 5: phase4-ahead] Phase 4 ARM64 Draw Ahead (0.40 zero-bounce) + Separate UI Mask HUD Pin"
         echo "  (Note: If not yet signed with allow-jit, run './scripts/launch_cp2077.sh --prepare-sign' first.)"
         export FRAMEWARP_DIAG_LOG="$OUT_DIR/05_phase4_ahead.log"
         export FRAMEWARP_HUD_PRESERVE=1
         export FRAMEWARP_LOW_LATENCY=1
         export FRAMEWARP_MATCH_ACCEL=1
         export FRAMEWARP_INPUT_DELAY=0
-        export FRAMEWARP_AHEAD=0.35
+        export FRAMEWARP_AHEAD=0.40
         export FRAMEWARP_EDGE_BLUR=0.0
         unset FRAMEWARP_DISABLE_PHASE4 || true
         exec "$ROOT_DIR/scripts/launch_cp2077.sh"

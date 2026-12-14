@@ -29,8 +29,8 @@ struct Config {
     std::atomic<bool>  match_macos_accel{true};     // Use 1000Hz CGEventTap accelerated deltas (matches Cyberpunk NSEvent.deltaX!)
     std::atomic<int>   extra_fps{0};                // Extra Frames target FPS (0 = off, 120/240/etc.)
     std::atomic<int>   input_delay_ms{0};           // 0..50 ms: aim warp slightly in past for smaller edge strips
-    std::atomic<float> draw_ahead{0.55f};           // 0.0..2.0 (PageUp/PageDown +/- 0.10; 0.55 default matches chasmlol)
-    std::atomic<float> edge_blur{0.35f};            // 0.0..2.0 subtle directional edge blend (never blurs valid interior)
+    std::atomic<float> draw_ahead{0.40f};           // 0.0..2.0 (PageUp/PageDown +/- 0.10; 0.40 zero-bounce default)
+    std::atomic<float> edge_blur{0.0f};             // 0.0..2.0 optional directional edge blend (0 = crisp undistorted edges)
     std::atomic<float> viewmodel_metres{0.0f};      // Near-depth exclusion threshold (0 = off; raise in F9/Ctrl+Opt+M menu if synced)
     std::atomic<bool>  gun_held_still{true};        // Stabilize weapon plane under Draw Ahead
     std::atomic<bool>  late_latch_enabled{true};    // MTLSharedEvent GPU gate + UMA matrix update

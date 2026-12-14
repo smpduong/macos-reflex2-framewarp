@@ -10,8 +10,9 @@ A native, clean-room **Metal + Apple Silicon** implementation of **Reflex 2–st
 
 | Component | Implementation | Measured Cost (M5 Max) |
 |---|---|---|
-| **GPU Frame Warp Compute** | Clean-room Metal 3.2 (`shaders/framewarp.metal`): pure-rotation exact homography (`P·R⁻¹·P⁻¹`), 64-bit `atomic_max` Z-buffered 3D splat, 8-ray background-biased disocclusion inpainting, directional edge blend, HUD & viewmodel masks | **0.70 ms** (1440p) / **1.06 ms** (4K HDR) pure rotation<br>**0.80 ms** (1440p) / **1.80 ms** (4K) full 3D Z-splat |
-| **Apple Silicon UMA Late-Latching** | `MTLSharedEvent` GPU arrival gate + `QOS_CLASS_USER_INTERACTIVE` CPU matrix write into coherent `MTLStorageModeShared` 8-slot ring buffer + 250 ms deadlock watchdog | **~350 µs** wakeup latency, 0 timeouts |
+| **GPU Frame Warp Compute** | Clean-room Metal 3.2 (`shaders/framewarp.metal`): pure-rotation exact homography (`P·R⁻¹·P⁻¹`), 64-bit `atomic_max` Z-buffered 3D splat, 8-ray background-biased disocclusion inpainting, directional edge blend, and zero-window GPU bitmap-font OSD | **0.48 ms** (1440p) / **1.04 ms** (4K HDR) pure rotation<br>**0.75 ms** (1440p) / **1.80 ms** (4K) full 3D Z-splat |
+| **4K HDR10 HUD Pinning (`HUD:UI`)** | Captures Cyberpunk 2077's dedicated full-res `RGBA8Unorm_sRGB` transparent UI render target (`load=Clear`, `depth=nil`), erases HUD elements from the warp source (2 px halo dilation + 280 px minimap inpaint), and pins HDR10 PQ HUD unwarped | 100% HDR10-exact (`0.0` false positives on 3D world; zero world or HUD ghosting) |
+| **Apple Silicon UMA Late-Latching** | `MTLSharedEvent` GPU arrival gate + `QOS_CLASS_USER_INTERACTIVE` CPU matrix write into coherent `MTLStorageModeShared` 8-slot ring buffer + 250 ms deadlock watchdog | **~360 µs** wakeup latency, 0 timeouts |
 | **1000 Hz Mouse Input** | Dual-stream lock-free 16384-entry ring buffer: listen-only `CGEventTap` (`kCGMouseEventDeltaX/Y`, matches Cyberpunk's `NSEvent.deltaX` macOS pointer acceleration 1:1) + `IOHIDManager` raw mouse/keyboard hotkeys + `GameController` right-stick | Zero speed-dependent sensitivity drift (`R² ≈ 0.99–1.00`) |
 | **Low-Latency Swapchain** | Caps `CAMetalLayer.maximumDrawableCount` from `3 → 2` | Cuts ~15–20 ms of 4K swapchain queue latency |
 | **MetalFX 2× FG Pairing** | Exact FIFO pairing of `MTLFXFrameInterpolator` `[interp, real]` encodes to `presentDrawable:` + live `worldToViewMatrix` / `viewToClipMatrix` capture | Smooth 120 Hz pacing on both real & interpolated frames |
@@ -27,7 +28,7 @@ Requires Xcode Command Line Tools on Apple Silicon (`arm64`, macOS 15+). Shaders
 # Build MetalWarpLab, test_warp_math, libMetalFrameWarpProbe.dylib, and libMetalFrameWarp.dylib
 make all
 
-# Run the automated 16-check Apple Silicon GPU + Math + ARM64 ABI test suite
+# Run the automated 17-check Apple Silicon GPU + Math + ARM64 ABI test suite
 ./scripts/run_test_bundle.sh offline
 ```
 
@@ -54,6 +55,8 @@ CDPR's official macOS Steam binary already carries `allow-dyld-environment-varia
 ```
 
 > Grant **Input Monitoring** permission to your terminal app (`System Settings → Privacy & Security → Input Monitoring`) so `CGEventTap` + `IOHIDManager` can capture 1000 Hz mouse deltas and raw hotkeys inside fullscreen games.
+>
+> **Tip for native macOS `Cmd+Tab` / Spaces switching:** Launching directly via Steam Launch Options (`DYLD_INSERT_LIBRARIES="/path/to/build/libMetalFrameWarp.dylib" %command%`) uses native LaunchServices fullscreen focus rather than Terminal `exec`.
 
 ### 3. Optional Phase 4: ARM64 Draw Ahead + Gun Held Still
 To enable native ARM64 `look_turn`, `set_frame_camera` Draw Ahead, and `plane_cameras` Gun Held Still (requires `allow-jit` for `MAP_JIT` trampolines; **SIP remains ON** and original binary is backed up automatically):
@@ -77,12 +80,12 @@ Use `./scripts/run_test_bundle.sh <bundle>` to run isolated profiles with per-bu
 
 | Bundle | Command | Purpose |
 |---|---|---|
-| **Offline Suite** | `./scripts/run_test_bundle.sh offline` | 16 automated GPU reprojection, HUD, viewmodel, `CGEventTap`, quaternion, and ARM64 prologue checks + M5 Max benchmarks |
-| **1. Baseline** | `./scripts/run_test_bundle.sh baseline` | HDR-safe defaults (`Pin HUD OFF`, `2 Drawables`, `CGEvent Accel`, `0 ms` delay) |
+| **Offline Suite** | `./scripts/run_test_bundle.sh offline` | 17 automated GPU reprojection, HUD, viewmodel, GPU OSD, `CGEventTap`, quaternion, and ARM64 prologue checks + M5 Max benchmarks |
+| **1. Baseline** | `./scripts/run_test_bundle.sh baseline` | Pure Frame Warp (`HUD:UI` HDR10 pinning, `2 Drawables`, `CGEvent Accel`, `0 ms` delay, crisp `0.0` edge blur) |
 | **2. Low Border** | `./scripts/run_test_bundle.sh low-border` | Baseline + `Input Delay = 15 ms` (halves fast-flick edge shift without re-signing) |
-| **3. HDR Probe** | `./scripts/run_test_bundle.sh hdr-probe` | Samples center `RGBA16Float` pixels of `backbuf` vs `MTLFXFrameInterpolator` HUDless textures |
-| **4. Extra 240** | `./scripts/run_test_bundle.sh extra-240` | Click-through 240 FPS EDR overlay between base game frames |
-| **5. Phase 4 Draw Ahead** | `./scripts/run_test_bundle.sh phase4-ahead` | Full ARM64 `look_turn` + `set_frame_camera` Draw Ahead (`0.70`) + `plane_cameras` Gun Held Still |
+| **3. HDR Probe** | `./scripts/run_test_bundle.sh hdr-probe` | Baseline + `HUD:UI` + one-shot HDR pixel diagnostics |
+| **4. Extra 240** | `./scripts/run_test_bundle.sh extra-240` | Click-through 240 FPS HDR10-matched overlay between base game frames |
+| **5. Phase 4 Draw Ahead** | `./scripts/run_test_bundle.sh phase4-ahead` | Full ARM64 `look_turn` + zero-bounce `set_frame_camera` Draw Ahead (`0.40`) + `plane_cameras` Gun Held Still + `HUD:UI` |
 
 ---
 

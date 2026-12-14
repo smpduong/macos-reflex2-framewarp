@@ -347,7 +347,8 @@ static void* detour_set_frame_camera(void* frame, void* camera) {
     uint64_t now = now_us();
 
     double cur_mx = 0.0, cur_my = 0.0;
-    impl->input->latest_mouse_f(cur_mx, cur_my);
+    uint64_t last_mouse_us = 0;
+    impl->input->latest_mouse_f(cur_mx, cur_my, &last_mouse_us);
 
     double vx = 0.0, vy = 0.0;
     impl->input->mouse_velocity(vx, vy, 10000);
@@ -371,17 +372,29 @@ static void* detour_set_frame_camera(void* frame, void* camera) {
         impl->smooth_vy = filter_vel(impl->smooth_vy, vy);
 
         bool allow_ahead = (share > 0.001f && level);
+        bool look_fresh  = impl->has_look_read;
         if (impl->look_ok.load(std::memory_order_relaxed)) {
-            // Pause Draw Ahead only if look_turn has been idle >120ms (menus/cutscenes), NOT on single-frame CPU jitter!
+            // Pause Draw Ahead AND refuse stale last_look_mx/my whenever look_turn has been idle >120ms
+            // (menus, alt-tab, pause screen). Previously stale pre-menu last_look_mx/my leaked into HandedEntry
+            // after menu close, causing an instant +82px snap and permanent 21.9 deg stuck warp while standing still!
             if (impl->look.last_look_us == 0 || (now > impl->look.last_look_us && (now - impl->look.last_look_us) > 120000ULL)) {
                 allow_ahead = false;
+                look_fresh  = false;
             }
         }
         impl->looks_since_cam = 0;
 
-        if (impl->has_look_read) {
-            read_mx = impl->last_look_mx;
-            read_my = impl->last_look_my;
+        bool mouse_idle = (last_mouse_us == 0 || (now > last_mouse_us && (now - last_mouse_us) > 60000ULL));
+        if (look_fresh && !mouse_idle) {
+            double ux = cur_mx - impl->last_look_mx;
+            double uy = cur_my - impl->last_look_my;
+            // Guard against cursor jumps accumulated across menu/overlay transitions (>400 counts in 1 frame)
+            if (std::fabs(ux) < 400.0 && std::fabs(uy) < 400.0) {
+                read_mx = impl->last_look_mx;
+                read_my = impl->last_look_my;
+            } else {
+                allow_ahead = false;
+            }
         }
 
         // CRITICAL: Always prefer fallback_rpc_x/y (measured directly in rad / CGEventTap_count from MetalFX!)
@@ -399,12 +412,10 @@ static void* detour_set_frame_camera(void* frame, void* camera) {
 
         if (allow_ahead && ahead_us > 0.0) {
             double ahead_s = ahead_us * 1e-6;
-            // Phase-locked Draw Ahead: now that present_fifo is verified 0-frame locked (corr=0.9927,
-            // 0.00 px stop error), Draw Ahead can safely absorb ~75-85% of fast-swipe latency (up to +/-22 deg),
-            // collapsing the wide uncovered edge border down to a tiny peripheral fringe!
-            // Zero-overshoot velocity filter still snaps vel to 0 immediately on stop/reversal.
-            double unconsumed_x = impl->has_look_read ? (cur_mx - read_mx) : 0.0;
-            double unconsumed_y = impl->has_look_read ? (cur_my - read_my) : 0.0;
+            // Phase-locked Draw Ahead with zero-overshoot velocity filter:
+            // unconsumed_x/y is strictly 0 when mouse is idle or look_turn is stale.
+            double unconsumed_x = (look_fresh && !mouse_idle) ? (cur_mx - read_mx) : 0.0;
+            double unconsumed_y = (look_fresh && !mouse_idle) ? (cur_my - read_my) : 0.0;
             double vel_x = impl->smooth_vx * ahead_s;
             double vel_y = impl->smooth_vy * ahead_s;
             double pred_x = unconsumed_x + vel_x;

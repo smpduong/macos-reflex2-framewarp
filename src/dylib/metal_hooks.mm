@@ -51,13 +51,17 @@ struct QueuedPresent {
     uint64_t         handed_us       = 0;
     double           lead_yaw        = 0.0;
     double           lead_pitch      = 0.0;
-    // Exact unwrapped drawn camera angles (integrated directly from w2v / frame+0x340 quaternion!).
-    // Completely eliminates multi-threaded look_turn read_mx jitter in both FI=OFF (1:1) and FI=ON!
+    // Exact unwrapped world-Z-up drawn camera angles & Axes (integrated directly from w2v / frame+0x340!).
+    // Completely eliminates multi-threaded look_turn read_mx jitter, pitch holonomy drift, and horizon roll!
     bool             has_drawn_angles      = false;
+    uint64_t         drawn_epoch           = 0;
     double           drawn_yaw             = 0.0;
     double           drawn_pitch           = 0.0;
     double           real_drawn_yaw        = 0.0;
     double           real_drawn_pitch      = 0.0;
+    bool             has_drawn_axes        = false;
+    Axes             drawn_axes{};
+    Axes             real_drawn_axes{};
     // Paired real(N) camera + GPU duplicate-frame diff buffer: if Apple MetalFX optical flow
     // aborts on a fast pan (>9 deg/frame) and duplicates real(N) into outputTexture,
     // q_interp automatically switches from 50% midpoint to real(N)'s exact camera (zero -50px teleports!).
@@ -208,9 +212,13 @@ struct HookState {
     bool                      has_last_popped = false;
     QueuedPresent             last_popped_qframe{};
 
-    // Exact quaternion-integrated drawn camera tracker (works identically for FI=ON & FI=OFF 1:1!)
+    // Exact world-Z-up drawn camera tracker (works identically for FI=ON & FI=OFF 1:1!)
+    // Uses exact world-Z yaw + exact elevation asin(fwd.z) (ZERO holonomy drift, ZERO cos(pitch) shrink!)
+    // and epoch-tagged atomic snapshots so resets/menus can NEVER mismatch buffered FIFO frames!
     bool                      drawn_track_valid = false;
-    simd::float4x4            prev_drawn_rot    = matrix_identity_float4x4;
+    uint64_t                  drawn_epoch       = 0;
+    Axes                      prev_drawn_axes{};
+    double                    prev_world_yaw    = 0.0;
     double                    cum_drawn_yaw     = 0.0;
     double                    cum_drawn_pitch   = 0.0;
     double                    prev_drawn_yaw    = 0.0;
@@ -221,10 +229,12 @@ struct HookState {
     double                    track_rpc_y       = 0.0;
     uint64_t                  drawn_track_us    = 0;
     uint64_t                  last_ts_da_seq    = 0;
-    std::atomic<double>       live_off_yaw{0.0};
-    std::atomic<double>       live_off_pitch{0.0};
-    std::atomic<double>       live_rpc_x{0.0};
-    std::atomic<double>       live_rpc_y{0.0};
+    std::mutex                live_track_mtx;
+    double                    live_off_yaw      = 0.0;
+    double                    live_off_pitch    = 0.0;
+    double                    live_rpc_x        = 0.0;
+    double                    live_rpc_y        = 0.0;
+    uint64_t                  live_drawn_epoch  = 0;
 
     // Dynamic 1:1 FG aim spacing (eliminates 2:1 GPU wake judder: 7.5ms interp vs 15ms real -> 11.25ms / 11.25ms!)
     std::atomic<uint64_t>     fg_last_real_wake_us{0};
@@ -582,12 +592,11 @@ static void save_burst_async(HookState* s) {
     });
 }
 
-// Integrates exact rendered camera orientation from Cyberpunk's 3D rotation matrix (w2v or frame+0x340 quat)
-// and maintains an ultra-smooth mouse-to-world compass offset (live_off_yaw/pitch).
-// Because rendered frame N's angle `cum_drawn_yaw[N]` is exact to 0.00001 deg, warping by
-// `(live_off_yaw + cur_mx * rpc_x) - cum_drawn_yaw[N]` cancels 100% of multi-threaded read_mx jitter
-// and 100% of Draw Ahead steps in BOTH FI=OFF (1:1 Native) and FI=ON!
-static bool track_drawn_camera(HookState* s, const simd::float4x4& drawn_rot,
+// Integrates exact rendered world-Z-up camera orientation from Cyberpunk's camera Axes (w2v or frame+0x340)
+// and maintains an ultra-smooth, epoch-tagged mouse-to-world compass offset (live_off_yaw/pitch).
+// Because world yaw is unwrapped around world +Z and pitch is exact asin(fwd.z), there is ZERO spherical
+// holonomy pitch drift, ZERO cos(pitch) shrink, and ZERO stale-menu snap across pause/alt-tab!
+static bool track_drawn_camera(HookState* s, const Axes& drawn_axes,
                                double lead_yaw, double lead_pitch,
                                double obs_mx, double obs_my, uint64_t now)
 {
@@ -595,6 +604,19 @@ static bool track_drawn_camera(HookState* s, const simd::float4x4& drawn_rot,
     double rpc_y = s->status.calib_rad_per_count_y;
     if (std::fabs(rpc_x) < 1e-6) return false;
     if (std::fabs(rpc_y) < 1e-6) rpc_y = rpc_x;
+
+    // Never allow stale pre-menu read_mx/my when the mouse is idle (>80ms without movement)!
+    double cur_x = 0.0, cur_y = 0.0;
+    uint64_t last_m_us = 0;
+    s->input->latest_mouse_f(cur_x, cur_y, &last_m_us);
+    bool idle = (last_m_us == 0 || (now > last_m_us && (now - last_m_us) > 80000ULL));
+    if (idle) {
+        obs_mx = cur_x;
+        obs_my = cur_y;
+    }
+
+    double wy = 0.0, wp = 0.0;
+    extract_world_zup_angles(drawn_axes, wy, wp);
 
     // Preserve continuity of (smooth_off + obs_mx * rpc) whenever rpc refines slightly
     if (s->drawn_track_valid && std::fabs(s->track_rpc_x) > 1e-6 &&
@@ -607,32 +629,36 @@ static bool track_drawn_camera(HookState* s, const simd::float4x4& drawn_rot,
 
     bool reset = (!s->drawn_track_valid || (now > s->drawn_track_us && (now - s->drawn_track_us) > 250000ULL));
     if (reset) {
-        s->prev_drawn_rot    = drawn_rot;
+        s->drawn_epoch++;
+        s->prev_drawn_axes   = drawn_axes;
+        s->prev_world_yaw    = wy;
         s->cum_drawn_yaw     = 0.0;
-        s->cum_drawn_pitch   = 0.0;
+        s->cum_drawn_pitch   = wp;
         s->prev_drawn_yaw    = 0.0;
-        s->prev_drawn_pitch  = 0.0;
-        s->smooth_off_yaw    = -lead_yaw   - obs_mx * rpc_x;
-        s->smooth_off_pitch  = -lead_pitch - obs_my * rpc_y;
+        s->prev_drawn_pitch  = wp;
+        s->smooth_off_yaw    = s->cum_drawn_yaw   - lead_yaw   - obs_mx * rpc_x;
+        s->smooth_off_pitch  = s->cum_drawn_pitch - lead_pitch - obs_my * rpc_y;
         s->drawn_track_valid = true;
         s->drawn_track_us    = now;
     } else {
-        double dy = 0.0, dp = 0.0;
-        extract_view_rotation_delta(s->prev_drawn_rot, drawn_rot, dy, dp);
-        s->prev_drawn_rot = drawn_rot;
+        double dy = unwrap_angle_delta(s->prev_world_yaw, wy);
+        double dp = wp - s->cum_drawn_pitch;
+        s->prev_world_yaw = wy;
         if (std::fabs(dy) > 0.65 || std::fabs(dp) > 0.65) {
-            // Cutscene / fast-travel camera cut -> snap cleanly
+            // Cutscene / fast-travel camera cut -> snap cleanly on a new epoch so old FIFO frames never snap!
+            s->drawn_epoch++;
+            s->prev_drawn_axes  = drawn_axes;
             s->cum_drawn_yaw    = 0.0;
-            s->cum_drawn_pitch  = 0.0;
+            s->cum_drawn_pitch  = wp;
             s->prev_drawn_yaw   = 0.0;
-            s->prev_drawn_pitch = 0.0;
-            s->smooth_off_yaw   = -lead_yaw   - obs_mx * rpc_x;
-            s->smooth_off_pitch = -lead_pitch - obs_my * rpc_y;
+            s->prev_drawn_pitch = wp;
+            s->smooth_off_yaw   = s->cum_drawn_yaw   - lead_yaw   - obs_mx * rpc_x;
+            s->smooth_off_pitch = s->cum_drawn_pitch - lead_pitch - obs_my * rpc_y;
         } else {
             s->prev_drawn_yaw   = s->cum_drawn_yaw;
             s->prev_drawn_pitch = s->cum_drawn_pitch;
             s->cum_drawn_yaw   += dy;
-            s->cum_drawn_pitch += dp;
+            s->cum_drawn_pitch  = wp; // Exact world elevation: ZERO integration drift ever!
 
             double own_y     = s->cum_drawn_yaw   - lead_yaw;
             double own_p     = s->cum_drawn_pitch - lead_pitch;
@@ -642,16 +668,12 @@ static bool track_drawn_camera(HookState* s, const simd::float4x4& drawn_rot,
             double err_y = obs_off_y - s->smooth_off_yaw;
             double err_p = obs_off_p - s->smooth_off_pitch;
             if (std::fabs(err_y) > 0.35 || std::fabs(err_p) > 0.35) {
+                s->drawn_epoch++;
                 s->smooth_off_yaw   = obs_off_y;
                 s->smooth_off_pitch = obs_off_p;
             } else {
-                // Check if mouse has been idle >100ms (settle cleanly to 0.00 deg when still;
-                // stay rock-solid alpha=0.03 during motion so multi-thread jitter is attenuated 33x!)
-                double dummy_x = 0.0, dummy_y = 0.0;
-                uint64_t last_m_us = 0;
-                s->input->latest_mouse_f(dummy_x, dummy_y, &last_m_us);
-                bool idle = (last_m_us == 0 || (now > last_m_us && (now - last_m_us) > 100000ULL));
-                double alpha = idle ? 0.25 : 0.03;
+                // Settle swiftly to literal 0.00 deg when idle (alpha=0.35); stay rock-solid (alpha=0.05) during motion.
+                double alpha = idle ? 0.35 : 0.05;
                 s->smooth_off_yaw   += err_y * alpha;
                 s->smooth_off_pitch += err_p * alpha;
             }
@@ -659,10 +681,14 @@ static bool track_drawn_camera(HookState* s, const simd::float4x4& drawn_rot,
         s->drawn_track_us = now;
     }
 
-    s->live_off_yaw.store(s->smooth_off_yaw, std::memory_order_relaxed);
-    s->live_off_pitch.store(s->smooth_off_pitch, std::memory_order_relaxed);
-    s->live_rpc_x.store(rpc_x, std::memory_order_relaxed);
-    s->live_rpc_y.store(rpc_y, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> tlk(s->live_track_mtx);
+        s->live_off_yaw     = s->smooth_off_yaw;
+        s->live_off_pitch   = s->smooth_off_pitch;
+        s->live_rpc_x       = rpc_x;
+        s->live_rpc_y       = rpc_y;
+        s->live_drawn_epoch = s->drawn_epoch;
+    }
     return true;
 }
 
@@ -700,11 +726,11 @@ static void compute_delta_angles(HookState* s, double ref_x, double ref_y, uint6
     double dx = cur_x - ref_x;
     double dy = cur_y - ref_y;
 
-    // Clamp max single-frame warp to +/- 35 deg during normal play (prevents 18-deg rubber-wall clip on
-    // fast 500 deg/s flicks!) or +/- 65 deg when Freeze Frame is active.
+    // Clamp max single-frame warp to +/- 45 deg yaw / +/- 30 deg pitch during normal play
+    // (prevents rubber-wall stall on rapid 500 deg/s flicks!) or +/- 65 deg when Freeze Frame is active.
     bool frozen = s->cfg && s->cfg->freeze_frame.load(std::memory_order_relaxed);
-    double max_yaw   = frozen ? 1.15 : 0.61;
-    double max_pitch = frozen ? 0.90 : 0.44;
+    double max_yaw   = frozen ? 1.15 : 0.785;
+    double max_pitch = frozen ? 0.90 : 0.52;
     out_dyaw   = float(std::clamp(dx * rpc_x * scale - baked_lead_yaw,   -max_yaw,   max_yaw));
     out_dpitch = float(std::clamp(dy * rpc_y * scale - baked_lead_pitch, -max_pitch, max_pitch));
 }
@@ -858,7 +884,7 @@ static void hook_fi_encode(id self, SEL _cmd, id cmdBufObj) {
             if (cursor_locked && s->calib_valid && s->calib_prev_fi_us > 0 && now > s->calib_prev_fi_us &&
                 (now - s->calib_prev_fi_us) < 120000ULL) {
                 double dyaw = 0.0, dpitch = 0.0;
-                extract_view_rotation_delta(s->calib_prev_w2v, w2v, dyaw, dpitch);
+                extract_world_zup_delta(s->calib_prev_w2v, w2v, dyaw, dpitch);
                 // Strip Draw Ahead rotation delta so auto-calibration measures pure game sensitivity!
                 dyaw   -= (cur_lead_yaw   - s->prev_calib_lead_yaw);
                 dpitch -= (cur_lead_pitch - s->prev_calib_lead_pitch);
@@ -1082,7 +1108,7 @@ static void hook_fi_encode(id self, SEL _cmd, id cmdBufObj) {
                 s->drawn_track_valid = false;
             }
 
-            // Integrate exact rendered camera orientation directly from Cyberpunk's w2v matrix!
+            // Integrate exact rendered world-Z-up camera orientation directly from Cyberpunk's w2v matrix!
             double fi_obs_mx = 0.0, fi_obs_my = 0.0;
             if (matched_da) {
                 fi_obs_mx = cur_da.read_mx;
@@ -1090,15 +1116,25 @@ static void hook_fi_encode(id self, SEL _cmd, id cmdBufObj) {
             } else {
                 s->input->mouse_at_time_f(real_cam_t, fi_obs_mx, fi_obs_my);
             }
-            if (track_drawn_camera(s, w2v, cur_lead_yaw, cur_lead_pitch, fi_obs_mx, fi_obs_my, now)) {
+            Axes cur_axes = axes_from_w2v_lh(w2v);
+            Axes prev_ax  = s->drawn_track_valid ? s->prev_drawn_axes : cur_axes;
+            if (track_drawn_camera(s, cur_axes, cur_lead_yaw, cur_lead_pitch, fi_obs_mx, fi_obs_my, now)) {
                 q_real.has_drawn_angles   = true;
+                q_real.drawn_epoch        = s->drawn_epoch;
                 q_real.drawn_yaw          = s->cum_drawn_yaw;
                 q_real.drawn_pitch        = s->cum_drawn_pitch;
+                q_real.has_drawn_axes     = true;
+                q_real.drawn_axes         = cur_axes;
                 q_interp.has_drawn_angles = true;
+                q_interp.drawn_epoch      = s->drawn_epoch;
                 q_interp.drawn_yaw        = 0.5 * (s->prev_drawn_yaw + s->cum_drawn_yaw);
                 q_interp.drawn_pitch      = 0.5 * (s->prev_drawn_pitch + s->cum_drawn_pitch);
                 q_interp.real_drawn_yaw   = s->cum_drawn_yaw;
                 q_interp.real_drawn_pitch = s->cum_drawn_pitch;
+                q_interp.has_drawn_axes   = true;
+                q_interp.drawn_axes       = partway(prev_ax, cur_axes, 0.5);
+                q_interp.real_drawn_axes  = cur_axes;
+                s->prev_drawn_axes        = cur_axes;
             }
 
             // Keep FIFO tightly synchronized with Cyberpunk's verified 1-base-frame (2-present) FG pacing delay:
@@ -1266,16 +1302,19 @@ static void hook_ts_encode(id self, SEL _cmd, id cmdBufObj) {
                     q_ts.lead_yaw    = da.lead_yaw;
                     q_ts.lead_pitch  = da.lead_pitch;
                     q_ts.cam_time_us = da.handed_us;
-                    // Integrate exact quaternion orientation from frame+0x340 (eliminates multi-thread read_mx jitter!)
+                    // Integrate exact world-Z-up quaternion orientation from frame+0x340 (eliminates multi-thread read_mx jitter!)
                     if (da.seq != s->last_ts_da_seq) {
                         s->last_ts_da_seq = da.seq;
-                        simd::float4x4 drawn_rot = make_rot_w2v_lh(da.drawn_axes);
-                        track_drawn_camera(s, drawn_rot, da.lead_yaw, da.lead_pitch, da.read_mx, da.read_my, now);
+                        track_drawn_camera(s, da.drawn_axes, da.lead_yaw, da.lead_pitch, da.read_mx, da.read_my, now);
+                        s->prev_drawn_axes = da.drawn_axes;
                     }
                     if (s->drawn_track_valid) {
                         q_ts.has_drawn_angles = true;
+                        q_ts.drawn_epoch      = s->drawn_epoch;
                         q_ts.drawn_yaw        = s->cum_drawn_yaw;
                         q_ts.drawn_pitch      = s->cum_drawn_pitch;
+                        q_ts.has_drawn_axes   = true;
+                        q_ts.drawn_axes       = da.drawn_axes;
                     }
                 }
             }
@@ -1474,6 +1513,12 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         std::lock_guard<std::mutex> lk(s->mtx);
         s->mouse_is_turning = false;
         s->status.mouse_is_turning = false;
+        if (s->drawn_track_valid) {
+            s->drawn_track_valid = false;
+            s->drawn_epoch++;
+            std::lock_guard<std::mutex> tlk(s->live_track_mtx);
+            s->live_drawn_epoch = s->drawn_epoch;
+        }
         return;
     }
 
@@ -1637,21 +1682,26 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         }
     }
 
-    // Use clean camera-origin pure-rotation math (P * inv(R) * inv(P)) — immune to -2604m world-space
-    // float32 precision loss and immune to async prev/curr camera swap artifacts!
+    // Use clean camera-origin world-Z-up rotation math (ZERO Dutch-angle roll, ZERO vertical bow,
+    // ZERO world-translation float32 precision loss, and epoch-safe across menus/cutscenes!).
     uint64_t enc_frame_idx     = snap.frame_index;
     bool     enc_is_interp     = is_fg_interp;
     uint64_t enc_cap_us        = snap.captured_us;
     bool     enc_fg_active     = s->status.metalfx_interpolator_seen && !frozen;
     bool     enc_has_drawn     = qframe.has_drawn_angles && !frozen;
+    uint64_t enc_drawn_epoch   = qframe.drawn_epoch;
     double   enc_drawn_yaw     = qframe.drawn_yaw;
     double   enc_drawn_pitch   = qframe.drawn_pitch;
     double   enc_real_drawn_y  = qframe.real_drawn_yaw;
     double   enc_real_drawn_p  = qframe.real_drawn_pitch;
+    bool     enc_has_axes      = qframe.has_drawn_axes && !frozen;
+    Axes     enc_drawn_axes    = qframe.drawn_axes;
+    Axes     enc_real_axes     = qframe.real_drawn_axes;
     id<MTLBuffer> enc_dup_buf  = (!frozen && is_fg_interp) ? qframe.dup_diff_buf : nil;
     auto make_mats = [s, rendered_w2v, rendered_v2c, ref_mx, ref_my, alt_mx, alt_my,
                       alt_lead_yaw, alt_lead_pitch, has_alt_real, enc_dup_buf, enc_fg_active,
-                      enc_has_drawn, enc_drawn_yaw, enc_drawn_pitch, enc_real_drawn_y, enc_real_drawn_p,
+                      enc_has_drawn, enc_drawn_epoch, enc_drawn_yaw, enc_drawn_pitch,
+                      enc_real_drawn_y, enc_real_drawn_p, enc_has_axes, enc_drawn_axes, enc_real_axes,
                       spacing_us, zoom_deg, baked_lead_yaw, baked_lead_pitch,
                       enc_frame_idx, enc_is_interp, enc_cap_us, now, bmeta]
                      (WarpMatricesGPU& out_m, uint64_t sample_us) -> bool {
@@ -1695,6 +1745,7 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         double eff_ref_mx = ref_mx, eff_ref_my = ref_my;
         double eff_lead_y = baked_lead_yaw, eff_lead_p = baked_lead_pitch;
         double eff_drawn_y = enc_drawn_yaw, eff_drawn_p = enc_drawn_pitch;
+        Axes   eff_axes    = enc_drawn_axes;
         int    dup_det    = 0;
         float  dup_diff   = -1.0f;
         if (enc_dup_buf != nil && has_alt_real) {
@@ -1707,6 +1758,7 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
                 eff_lead_p  = alt_lead_pitch;
                 eff_drawn_y = enc_real_drawn_y;
                 eff_drawn_p = enc_real_drawn_p;
+                eff_axes    = enc_real_axes;
             }
         }
 
@@ -1716,26 +1768,38 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
 
         float dyaw = 0.0f, dpitch = 0.0f;
         double cur_mx = 0.0, cur_my = 0.0;
-        double live_rx = s->live_rpc_x.load(std::memory_order_relaxed);
-        double live_ry = s->live_rpc_y.load(std::memory_order_relaxed);
-        if (enc_has_drawn && std::fabs(live_rx) > 1e-6) {
+        double live_off_y = 0.0, live_off_p = 0.0, live_rx = 0.0, live_ry = 0.0;
+        uint64_t live_ep = 0;
+        {
+            std::lock_guard<std::mutex> tlk(s->live_track_mtx);
+            live_off_y = s->live_off_yaw;
+            live_off_p = s->live_off_pitch;
+            live_rx    = s->live_rpc_x;
+            live_ry    = s->live_rpc_y;
+            live_ep    = s->live_drawn_epoch;
+        }
+        if (enc_has_drawn && enc_drawn_epoch == live_ep && std::fabs(live_rx) > 1e-6) {
             if (aim_us > 0) {
                 s->input->mouse_at_time_f(aim_us, cur_mx, cur_my);
             } else {
                 s->input->latest_mouse_f(cur_mx, cur_my);
             }
             double scale = s->sens_scale.load(std::memory_order_relaxed);
-            double target_y = s->live_off_yaw.load(std::memory_order_relaxed)   + cur_mx * live_rx * scale;
-            double target_p = s->live_off_pitch.load(std::memory_order_relaxed) + cur_my * live_ry * scale;
-            dyaw   = float(std::clamp(target_y - eff_drawn_y, -0.61, 0.61));
-            dpitch = float(std::clamp(target_p - eff_drawn_p, -0.44, 0.44));
+            double target_y = live_off_y + cur_mx * live_rx * scale;
+            double target_p = live_off_p + cur_my * live_ry * scale;
+            dyaw   = float(std::clamp(target_y - eff_drawn_y, -0.785, 0.785));
+            dpitch = float(std::clamp(target_p - eff_drawn_p, -0.52,  0.52));
         } else {
             compute_delta_angles(s, eff_ref_mx, eff_ref_my, aim_us, eff_lead_y, eff_lead_p,
                                  dyaw, dpitch, &cur_mx, &cur_my);
         }
 
         simd::float4x4 target_v2c = zoom_out_projection(rendered_v2c, zoom_deg);
-        build_pure_rotation_warp_matrices(out_m, dyaw, dpitch, target_v2c, rendered_v2c);
+        if (enc_has_axes) {
+            build_world_zup_rotation_warp_matrices(out_m, eff_axes, dyaw, dpitch, target_v2c, rendered_v2c);
+        } else {
+            build_pure_rotation_warp_matrices(out_m, dyaw, dpitch, target_v2c, rendered_v2c);
+        }
         (void)rendered_w2v;
 
         float deg = std::sqrt(dyaw * dyaw + dpitch * dpitch) * 57.29578f;

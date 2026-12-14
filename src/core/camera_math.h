@@ -240,6 +240,82 @@ inline simd::float4x4 make_rot_w2v_lh(const Axes& a) {
     return m;
 }
 
+// Extract REDengine Z-up world camera Axes from Cyberpunk's LH worldToViewMatrix (rows 0, 1, 2).
+inline Axes axes_from_w2v_lh(const simd::float4x4& w2v) {
+    Axes a;
+    a.right = normalize({double(w2v.columns[0][0]), double(w2v.columns[1][0]), double(w2v.columns[2][0])});
+    a.up    = normalize({double(w2v.columns[0][1]), double(w2v.columns[1][1]), double(w2v.columns[2][1])});
+    a.fwd   = normalize({double(w2v.columns[0][2]), double(w2v.columns[1][2]), double(w2v.columns[2][2])});
+    return a;
+}
+
+// Exact world-space Z-up Euler (yaw, pitch) from camera Axes:
+//   - yaw   is pure rotation around world +Z (0 when fwd=+Y, +pi/2 when fwd=-X) — ZERO cos(pitch) shrink!
+//   - pitch is exact elevation asin(fwd.z) in [-pi/2, +pi/2] — ZERO spherical holonomy drift!
+inline void extract_world_zup_angles(const Axes& a, double& out_yaw_rad, double& out_pitch_rad) {
+    out_pitch_rad = std::asin(std::clamp(a.fwd.z, -1.0, 1.0));
+    double horiz  = std::hypot(a.fwd.x, a.fwd.y);
+    if (horiz > 0.15) {
+        out_yaw_rad = std::atan2(-a.fwd.x, a.fwd.y);
+    } else {
+        out_yaw_rad = std::atan2(a.right.y, a.right.x);
+    }
+}
+
+inline void extract_world_zup_angles(const simd::float4x4& w2v, double& out_yaw_rad, double& out_pitch_rad) {
+    extract_world_zup_angles(axes_from_w2v_lh(w2v), out_yaw_rad, out_pitch_rad);
+}
+
+inline double unwrap_angle_delta(double prev_rad, double curr_rad) {
+    double d = curr_rad - prev_rad;
+    return std::atan2(std::sin(d), std::cos(d));
+}
+
+// Exact world-space Z-up (dyaw, dpitch) between two Cyberpunk LH worldToViewMatrices.
+// Immune to view-space cos(pitch) yaw shrink AND sin(pitch)*cos(pitch)*(1-cos(dyaw)) fake pitch drift!
+inline void extract_world_zup_delta(
+    const simd::float4x4& prev_w2v,
+    const simd::float4x4& curr_w2v,
+    double& out_dyaw_rad,
+    double& out_dpitch_rad)
+{
+    double y0 = 0.0, p0 = 0.0, y1 = 0.0, p1 = 0.0;
+    extract_world_zup_angles(prev_w2v, y0, p0);
+    extract_world_zup_angles(curr_w2v, y1, p1);
+    out_dyaw_rad   = unwrap_angle_delta(y0, y1);
+    out_dpitch_rad = p1 - p0;
+}
+
+// Exact camera-origin world-Z-up rotation warp matrices:
+//   Turns the camera around world +Z by dyaw_rad and local right by dpitch_rad, keeping the horizon
+//   100% level (ZERO Dutch-angle roll and ZERO vertical bow when turning while looking up or down!)
+//   while remaining completely immune to large world-coordinate float32 precision loss.
+inline void build_world_zup_rotation_warp_matrices(
+    WarpMatricesGPU&      out,
+    const Axes&           rendered_axes,
+    float                 dyaw_rad,
+    float                 dpitch_rad,
+    const simd::float4x4& target_v2c,
+    const simd::float4x4& rendered_v2c)
+{
+    double cur_pitch = std::asin(std::clamp(rendered_axes.fwd.z, -1.0, 1.0));
+    constexpr double kMaxPitch = 1.43; // ~82 deg
+    double eff_dp = std::clamp(cur_pitch + double(dpitch_rad), -kMaxPitch, kMaxPitch) - cur_pitch;
+
+    Axes target_axes = turned_about_up(rendered_axes, double(dyaw_rad), eff_dp, {0.0, 0.0, 1.0});
+    simd::float4x4 R_rend = make_rot_w2v_lh(rendered_axes);
+    simd::float4x4 R_targ = make_rot_w2v_lh(target_axes);
+    simd::float4x4 R_rel  = simd_mul(R_targ, simd_transpose(R_rend));
+    simd::float4x4 R_inv  = simd_transpose(R_rel);
+
+    simd::float4x4 inv_pt = simd_inverse(target_v2c);
+    simd::float4x4 inv_pr = simd_inverse(rendered_v2c);
+
+    out.to_drawn   = simd_mul(rendered_v2c, simd_mul(R_inv, inv_pt));
+    out.from_drawn = simd_mul(target_v2c,   simd_mul(R_rel, inv_pr));
+    out.to_prev    = matrix_identity_float4x4;
+}
+
 // Camera-origin pure-rotation warp matrices:
 //   to_drawn   = P_rend * inv(R) * inv(P_target)
 //   from_drawn = P_target * R * inv(P_rend)

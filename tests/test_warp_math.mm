@@ -360,6 +360,42 @@ int main() {
             CHECK(all_safe && catches_bad, "ARM64 trampoline PC-relative guard verified on all 4 Cyberpunk prologues");
         }
 
+        // Test 2f: World-Z-up angle extraction & warp matrix at pitch=+25 deg (ZERO cos(pitch) shrink, ZERO pitch holonomy, ZERO roll!)
+        {
+            double base_yaw   =  0.4;
+            double base_pitch =  25.0 * 3.141592653589793 / 180.0;
+            double turn_yaw   =  30.0 * 3.141592653589793 / 180.0;
+            Axes id_zup = {{1, 0, 0}, {0, 0, 1}, {0, 1, 0}};
+            Axes a0 = turned_about_up(id_zup, base_yaw, base_pitch, {0.0, 0.0, 1.0});
+            Axes a1 = turned_about_up(a0, turn_yaw, 0.0, {0.0, 0.0, 1.0});
+            simd::float4x4 w0 = make_rot_w2v_lh(a0);
+            simd::float4x4 w1 = make_rot_w2v_lh(a1);
+            double dy = 0.0, dp = 0.0;
+            extract_world_zup_delta(w0, w1, dy, dp);
+            CHECK(std::fabs(dy - turn_yaw) < 1e-5 && std::fabs(dp) < 1e-5,
+                  "World-Z-up delta at +25 deg pitch exact (dy=%.5f vs %.5f, dp=%.2e, zero holonomy!)",
+                  dy, turn_yaw, dp);
+
+            // Verify build_world_zup_rotation_warp_matrices matches exact a0 -> a1 homography (ZERO Dutch-angle roll!)
+            simd::float4x4 cp_proj = {0};
+            cp_proj.columns[0][0] = 0.92246f;
+            cp_proj.columns[1][1] = 1.47594f;
+            cp_proj.columns[2][3] = 1.0f;
+            cp_proj.columns[3][2] = 0.02f;
+            WarpMatricesGPU wm_zup{}, wm_ref{};
+            build_world_zup_rotation_warp_matrices(wm_zup, a0, float(turn_yaw), 0.0f, cp_proj, cp_proj);
+            build_warp_matrices(wm_ref, w1, cp_proj, w0, cp_proj);
+            float max_diff = 0.0f;
+            for (int c = 0; c < 4; ++c) {
+                for (int r = 0; r < 4; ++r) {
+                    max_diff = std::max(max_diff, std::fabs(wm_zup.to_drawn.columns[c][r] - wm_ref.to_drawn.columns[c][r]));
+                }
+            }
+            CHECK(max_diff < 1e-4f,
+                  "World-Z-up warp matrix matches exact 3D Z-up world camera (max_diff=%.2e, zero horizon roll!)",
+                  max_diff);
+        }
+
         // ------------------------------------------------------------------
         // Test 3: Real Apple Silicon GPU Benchmarks (1440p & 4K)
         // ------------------------------------------------------------------

@@ -212,15 +212,27 @@ kernel void fw_resolve_and_inpaint(
                 }
                 // Seamless multi-tap inward peripheral fill (never stretches a harsh 1px racing stripe!)
                 float2 raw_uv  = ndc_to_uv(s_ndc);
+                // Smooth 2D isotropic peripheral bokeh fill (eliminates horizontal barcode edge streaks!):
+                // Blurs in BOTH X and Y proportional to distance past the frustum edge, keeping the seam
+                // continuous at over_uv == 0 while dissolving sharp high-contrast features at wide flicks.
                 float2 clmp_uv = clamp(raw_uv, float2(1.5f) / fsize, 1.0f - float2(1.5f) / fsize);
                 float2 inward  = normalize(float2(0.5f) - clmp_uv + float2(1e-5f));
                 float  over_uv = length(raw_uv - clmp_uv);
-                float  step_uv = clamp(over_uv * 0.35f, 2.0f / fsize.x, 18.0f / fsize.x);
-                float3 acc = colour_tex.sample(lin, clmp_uv).rgb * 0.35f;
-                acc += colour_tex.sample(lin, clamp(clmp_uv + inward * step_uv * 1.0f, float2(0.0f), float2(1.0f))).rgb * 0.25f;
-                acc += colour_tex.sample(lin, clamp(clmp_uv + inward * step_uv * 2.0f, float2(0.0f), float2(1.0f))).rgb * 0.20f;
-                acc += colour_tex.sample(lin, clamp(clmp_uv + inward * step_uv * 3.5f, float2(0.0f), float2(1.0f))).rgb * 0.12f;
-                acc += colour_tex.sample(lin, clamp(clmp_uv + inward * step_uv * 5.0f, float2(0.0f), float2(1.0f))).rgb * 0.08f;
+                float  aspect  = fsize.x / max(fsize.y, 1.0f);
+                float  r_x     = clamp(over_uv * 0.45f, 1.5f / fsize.x, 0.032f);
+                float  r_y     = r_x * aspect;
+                float2 base_uv = clamp(clmp_uv + inward * (r_x * 0.65f),
+                                       float2(1.5f) / fsize, 1.0f - float2(1.5f) / fsize);
+                float3 acc = colour_tex.sample(lin, clmp_uv).rgb * 0.16f;
+                acc += colour_tex.sample(lin, base_uv).rgb * 0.20f;
+                acc += colour_tex.sample(lin, clamp(base_uv + float2( 0.0f,  r_y), float2(0.0f), float2(1.0f))).rgb * 0.12f;
+                acc += colour_tex.sample(lin, clamp(base_uv + float2( 0.0f, -r_y), float2(0.0f), float2(1.0f))).rgb * 0.12f;
+                acc += colour_tex.sample(lin, clamp(base_uv + float2( r_x,   0.0f), float2(0.0f), float2(1.0f))).rgb * 0.10f;
+                acc += colour_tex.sample(lin, clamp(base_uv + float2(-r_x,   0.0f), float2(0.0f), float2(1.0f))).rgb * 0.10f;
+                acc += colour_tex.sample(lin, clamp(base_uv + float2( r_x * 0.7f,  r_y * 1.4f), float2(0.0f), float2(1.0f))).rgb * 0.05f;
+                acc += colour_tex.sample(lin, clamp(base_uv + float2(-r_x * 0.7f,  r_y * 1.4f), float2(0.0f), float2(1.0f))).rgb * 0.05f;
+                acc += colour_tex.sample(lin, clamp(base_uv + float2( r_x * 0.7f, -r_y * 1.4f), float2(0.0f), float2(1.0f))).rgb * 0.05f;
+                acc += colour_tex.sample(lin, clamp(base_uv + float2(-r_x * 0.7f, -r_y * 1.4f), float2(0.0f), float2(1.0f))).rgb * 0.05f;
                 out_tex.write(float4(acc, 1.0f), gid);
                 hole_tex.write(float4(1.0f), gid);
                 return;
@@ -481,22 +493,31 @@ kernel void fw_hud_cover(
         };
         int2 ig = int2(gid);
         float a = ui_alpha_at(ig);
-        // 2px dilation for erasing anti-aliased HUD halo from the warp source
+        // 6px halo dilation for erasing anti-aliased HUD + additive glow halos (e.g. orange waypoint glow)
+        // from the warped background layer, while keeping the final pinning mask (.a) strictly crisp!
         float a_dil = max(a, max(
             max(ui_alpha_at(ig + int2( 2, 0)), ui_alpha_at(ig + int2(-2, 0))),
             max(ui_alpha_at(ig + int2( 0, 2)), ui_alpha_at(ig + int2( 0,-2)))));
+        a_dil = max(a_dil, max(
+            max(ui_alpha_at(ig + int2( 6, 0)), ui_alpha_at(ig + int2(-6, 0))),
+            max(ui_alpha_at(ig + int2( 0, 6)), ui_alpha_at(ig + int2( 0,-6)))));
+        a_dil = max(a_dil, max(
+            max(ui_alpha_at(ig + int2( 4, 4)), ui_alpha_at(ig + int2(-4, 4))),
+            max(ui_alpha_at(ig + int2( 4,-4)), ui_alpha_at(ig + int2(-4,-4)))));
         if (a_dil <= 0.004f) {
             cover_tex.write(float4(sb, 0.0f), gid);
             return;
         }
         float3 fill_sum = float3(0.0f);
         float  fill_w   = 0.0f;
-        const int radii[7] = {4, 10, 24, 56, 112, 192, 280};
+        const int radii[7] = {8, 16, 32, 64, 120, 196, 280};
         for (int ri = 0; ri < 7 && fill_w < 1.5f; ++ri) {
             int rad = radii[ri];
             for (int d = 0; d < 8; ++d) {
                 int2 q = clamp(ig + kSearchDirs[d] * rad, int2(0), int2(w - 1, h - 1));
-                if (ui_alpha_at(q) <= 0.008f) {
+                if (ui_alpha_at(q) <= 0.004f &&
+                    ui_alpha_at(q + int2(4, 0)) <= 0.008f && ui_alpha_at(q + int2(-4, 0)) <= 0.008f &&
+                    ui_alpha_at(q + int2(0, 4)) <= 0.008f && ui_alpha_at(q + int2(0, -4)) <= 0.008f) {
                     fill_sum += max(shown_tex.read(uint2(q)).rgb, 0.0f);
                     fill_w   += 1.0f;
                 }

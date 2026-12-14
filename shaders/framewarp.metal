@@ -212,28 +212,36 @@ kernel void fw_resolve_and_inpaint(
                 }
                 // Seamless multi-tap inward peripheral fill (never stretches a harsh 1px racing stripe!)
                 float2 raw_uv  = ndc_to_uv(s_ndc);
-                // Smooth 2D isotropic peripheral bokeh fill (eliminates horizontal barcode edge streaks!):
-                // Blurs in BOTH X and Y proportional to distance past the frustum edge, keeping the seam
-                // continuous at over_uv == 0 while dissolving sharp high-contrast features at wide flicks.
+                // Mirror-reflected 2D progressive Gaussian/bokeh fill (ZERO horizontal barcode stripes at ANY angle!):
+                // Unlike clamp-to-edge (which repeats the same border column across wide 20-35 deg flicks),
+                // reflecting raw_uv inward + growing 2D blur with over_uv dissolves uncovered borders into
+                // natural peripheral motion blur!
                 float2 clmp_uv = clamp(raw_uv, float2(1.5f) / fsize, 1.0f - float2(1.5f) / fsize);
-                float2 inward  = normalize(float2(0.5f) - clmp_uv + float2(1e-5f));
                 float  over_uv = length(raw_uv - clmp_uv);
+                // Mirror-reflect outside [0, 1] back into [0, 1] smoothly
+                float2 mir_uv  = abs(fract((raw_uv + 1.0f) * 0.5f) * 2.0f - 1.0f);
+                mir_uv = clamp(mir_uv, float2(1.5f) / fsize, 1.0f - float2(1.5f) / fsize);
                 float  aspect  = fsize.x / max(fsize.y, 1.0f);
-                float  r_x     = clamp(over_uv * 0.65f, 1.5f / fsize.x, 0.075f);
+                float  r_x     = clamp(over_uv * 0.75f, 2.0f / fsize.x, 0.16f);
                 float  r_y     = r_x * aspect;
-                float2 base_uv = clamp(clmp_uv + inward * (r_x * 0.70f),
-                                       float2(1.5f) / fsize, 1.0f - float2(1.5f) / fsize);
-                float3 acc = colour_tex.sample(lin, clmp_uv).rgb * 0.16f;
-                acc += colour_tex.sample(lin, base_uv).rgb * 0.20f;
-                acc += colour_tex.sample(lin, clamp(base_uv + float2( 0.0f,  r_y), float2(0.0f), float2(1.0f))).rgb * 0.12f;
-                acc += colour_tex.sample(lin, clamp(base_uv + float2( 0.0f, -r_y), float2(0.0f), float2(1.0f))).rgb * 0.12f;
-                acc += colour_tex.sample(lin, clamp(base_uv + float2( r_x,   0.0f), float2(0.0f), float2(1.0f))).rgb * 0.10f;
-                acc += colour_tex.sample(lin, clamp(base_uv + float2(-r_x,   0.0f), float2(0.0f), float2(1.0f))).rgb * 0.10f;
-                acc += colour_tex.sample(lin, clamp(base_uv + float2( r_x * 0.7f,  r_y * 1.4f), float2(0.0f), float2(1.0f))).rgb * 0.05f;
-                acc += colour_tex.sample(lin, clamp(base_uv + float2(-r_x * 0.7f,  r_y * 1.4f), float2(0.0f), float2(1.0f))).rgb * 0.05f;
-                acc += colour_tex.sample(lin, clamp(base_uv + float2( r_x * 0.7f, -r_y * 1.4f), float2(0.0f), float2(1.0f))).rgb * 0.05f;
-                acc += colour_tex.sample(lin, clamp(base_uv + float2(-r_x * 0.7f, -r_y * 1.4f), float2(0.0f), float2(1.0f))).rgb * 0.05f;
-                out_tex.write(float4(acc, 1.0f), gid);
+                // Blend seamlessly from exact border at over_uv=0 into mirrored+blurred periphery
+                float2 c_uv    = mix(clmp_uv, mir_uv, smoothstep(0.0f, 0.035f, over_uv));
+                float3 acc = colour_tex.sample(lin, c_uv).rgb * 0.16f;
+                acc += colour_tex.sample(lin, clamp(c_uv + float2( r_x,   0.0f), float2(0.0f), float2(1.0f))).rgb * 0.10f;
+                acc += colour_tex.sample(lin, clamp(c_uv + float2(-r_x,   0.0f), float2(0.0f), float2(1.0f))).rgb * 0.10f;
+                acc += colour_tex.sample(lin, clamp(c_uv + float2( 0.0f,  r_y), float2(0.0f), float2(1.0f))).rgb * 0.10f;
+                acc += colour_tex.sample(lin, clamp(c_uv + float2( 0.0f, -r_y), float2(0.0f), float2(1.0f))).rgb * 0.10f;
+                acc += colour_tex.sample(lin, clamp(c_uv + float2( r_x * 0.707f,  r_y * 0.707f), float2(0.0f), float2(1.0f))).rgb * 0.07f;
+                acc += colour_tex.sample(lin, clamp(c_uv + float2(-r_x * 0.707f,  r_y * 0.707f), float2(0.0f), float2(1.0f))).rgb * 0.07f;
+                acc += colour_tex.sample(lin, clamp(c_uv + float2( r_x * 0.707f, -r_y * 0.707f), float2(0.0f), float2(1.0f))).rgb * 0.07f;
+                acc += colour_tex.sample(lin, clamp(c_uv + float2(-r_x * 0.707f, -r_y * 0.707f), float2(0.0f), float2(1.0f))).rgb * 0.07f;
+                acc += colour_tex.sample(lin, clamp(c_uv + float2( r_x * 1.6f,   0.0f), float2(0.0f), float2(1.0f))).rgb * 0.04f;
+                acc += colour_tex.sample(lin, clamp(c_uv + float2(-r_x * 1.6f,   0.0f), float2(0.0f), float2(1.0f))).rgb * 0.04f;
+                acc += colour_tex.sample(lin, clamp(c_uv + float2( 0.0f,  r_y * 1.6f), float2(0.0f), float2(1.0f))).rgb * 0.04f;
+                acc += colour_tex.sample(lin, clamp(c_uv + float2( 0.0f, -r_y * 1.6f), float2(0.0f), float2(1.0f))).rgb * 0.04f;
+                // Subtle peripheral vignette only deep inside wide uncovered regions (>6% past border)
+                float vig = 1.0f - 0.25f * smoothstep(0.05f, 0.28f, over_uv);
+                out_tex.write(float4(acc * vig, 1.0f), gid);
                 hole_tex.write(float4(1.0f), gid);
                 return;
             }

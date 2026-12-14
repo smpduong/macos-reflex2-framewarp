@@ -94,14 +94,14 @@ case "$1" in
         ;;
 
     5|phase4-ahead)
-        echo "[Bundle 5: phase4-ahead] Phase 4 ARM64 Draw Ahead (0.85 phase-locked) + Separate UI Mask HUD Pin"
+        echo "[Bundle 5: phase4-ahead] Phase 4 ARM64 Draw Ahead (0.65, +/-10 deg) + Mirror 2D Blur + HUD Pin"
         echo "  (Note: If not yet signed with allow-jit, run './scripts/launch_cp2077.sh --prepare-sign' first.)"
         export FRAMEWARP_DIAG_LOG="$OUT_DIR/05_phase4_ahead.log"
         export FRAMEWARP_HUD_PRESERVE=1
         export FRAMEWARP_LOW_LATENCY=1
         export FRAMEWARP_MATCH_ACCEL=1
         export FRAMEWARP_INPUT_DELAY=0
-        export FRAMEWARP_AHEAD=0.85
+        export FRAMEWARP_AHEAD=0.65
         export FRAMEWARP_EDGE_BLUR=0.0
         export FRAMEWARP_SNAP_BURST="${FRAMEWARP_SNAP_BURST:-1}"
         unset FRAMEWARP_DISABLE_PHASE4 || true

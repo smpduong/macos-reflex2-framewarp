@@ -1447,9 +1447,9 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
                         if (prev_i > prev_r && t_eff > prev_i) {
                             uint64_t gap_ir = t_eff - prev_i;
                             uint64_t half_p = new_p / 2;
-                            uint64_t want = (gap_ir > half_p) ? std::min<uint64_t>(gap_ir - half_p, new_p / 3) : 0ULL;
+                            uint64_t want = (gap_ir > half_p) ? std::min<uint64_t>(gap_ir - half_p, new_p / 2) : 0ULL;
                             uint64_t cur_sp = s->fg_real_spacing_us.load(std::memory_order_relaxed);
-                            s->fg_real_spacing_us.store((cur_sp * 3 + want) / 4, std::memory_order_relaxed);
+                            s->fg_real_spacing_us.store(cur_sp == 0 ? want : ((cur_sp * 3 + want) / 4), std::memory_order_relaxed);
                         }
                     }
                 }

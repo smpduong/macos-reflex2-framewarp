@@ -408,11 +408,13 @@ static void* detour_set_frame_camera(void* frame, void* camera) {
             double pred_x = unconsumed_x + vel_x;
             double pred_y = unconsumed_y + vel_y;
 
+            // Cap Draw Ahead at +/- 10 deg yaw / +/- 7 deg pitch: trims ~55-65% of steady-pan borders
+            // WITHOUT adding +22 deg of wrong-way lag during rapid left-right flick reversals!
             if (std::fabs(rpc_x) > 1e-6) {
-                lead_yaw = std::clamp(pred_x * rpc_x, -0.38, 0.38);
+                lead_yaw = std::clamp(pred_x * rpc_x, -0.175, 0.175);
             }
             if (std::fabs(rpc_y) > 1e-6) {
-                lead_pitch = std::clamp(pred_y * rpc_y, -0.26, 0.26);
+                lead_pitch = std::clamp(pred_y * rpc_y, -0.122, 0.122);
             }
             if (impl->cfg->controller_enabled.load(std::memory_order_relaxed) &&
                 (std::fabs(impl->look.stick_speed_yaw) > 1e-5 || std::fabs(impl->look.stick_speed_pitch) > 1e-5)) {

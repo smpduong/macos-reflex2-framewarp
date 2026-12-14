@@ -24,6 +24,7 @@ struct ExtraFrameSnapshot {
     id<MTLTexture>   prev_colour    = nil;   // Optional previous HUD-less frame
     id<MTLTexture>   ui_or_backbuf  = nil;   // Optional UI or backbuffer-with-HUD
     HudMode          hud_mode       = HudMode::None;
+    float            hud_pq_scale   = 0.0f;
     bool             depth_inverted = true;
     float            near_plane     = 0.05f;
     simd::float4x4   rendered_w2v   = matrix_identity_float4x4;

@@ -35,6 +35,7 @@ struct WarpRequest {
     WarpMatricesGPU matrices{};
 
     HudMode hud_mode         = HudMode::None;
+    float   hud_pq_scale     = 0.0f;     // 0 = direct SDR hudless; >0 = Rec.709 -> Rec.2020 ST.2084 PQ (nits / 10000)
     bool    depth_inverted   = true;     // Cyberpunk 2077 & MetalWarpLab use Reversed-Z (near=1, far=0)
     float   near_plane       = 0.05f;
     float   viewmodel_metres = 0.75f;    // Near-depth exclusion threshold (0 = disabled)

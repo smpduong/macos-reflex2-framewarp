@@ -20,7 +20,7 @@ struct alignas(16) WarpParamsGPU {
     uint32_t has_prev_frame;
     uint32_t has_viewmodel;
     uint32_t debug_black;
-    uint32_t _pad0;
+    float    hud_pq_scale;
     uint32_t _pad1;
     uint32_t _pad2;
 };
@@ -269,6 +269,7 @@ bool MetalWarpEngine::encode(id<MTLCommandBuffer> cmdBuf, const WarpRequest& req
     params.has_prev_frame = (req.prev_colour != nil) ? 1u : 0u;
     params.has_viewmodel  = has_vm ? 1u : 0u;
     params.debug_black    = req.debug_black ? 1u : 0u;
+    params.hud_pq_scale   = req.hud_pq_scale;
 
     id<MTLComputeCommandEncoder> enc = [cmdBuf computeCommandEncoder];
     enc.label = @"FrameWarp.Compute";
@@ -307,14 +308,19 @@ bool MetalWarpEngine::encode(id<MTLCommandBuffer> cmdBuf, const WarpRequest& req
         dispatch_2d(enc, dw, dh);
     }
 
-    // Optional: Extract HUD cover from (backbuffer-with-HUD, hudless) when CompositedCover mode is active
+    // Optional: Extract HUD cover + synthesize clean warp source (bit-exact backbuf on 95% world,
+    // PQ/SDR-matched hudless behind 5% HUD) when CompositedCover mode is active!
     id<MTLTexture> active_cover = req.precomputed_cover ? req.precomputed_cover : impl_->cover_tex[slot];
+    id<MTLTexture> warp_colour  = req.colour;
     if (req.hud_mode == HudMode::CompositedCover && req.ui_or_backbuf && !req.precomputed_cover) {
         [enc setComputePipelineState:impl_->pso_cover];
         [enc setTexture:req.ui_or_backbuf atIndex:0];
         [enc setTexture:req.colour atIndex:1];
         [enc setTexture:impl_->cover_tex[slot] atIndex:2];
+        [enc setBytes:&params length:sizeof(params) atIndex:0];
         dispatch_2d(enc, w, h);
+        // Warp the synthesized cleaned source so 95% of pixels warp bit-exact backbuf (ZERO HDR shift/ghosting!)
+        warp_colour = impl_->cover_tex[slot];
     }
 
     // Pass 1 & 2: Clear + Forward Z-Buffered Splat (needed whenever translation parallax or viewmodel holes exist)
@@ -339,7 +345,7 @@ bool MetalWarpEngine::encode(id<MTLCommandBuffer> cmdBuf, const WarpRequest& req
 
     // Pass 3: Hybrid Forward-Guided Backward Resolve + Disocclusion Inpainting
     [enc setComputePipelineState:impl_->pso_resolve];
-    [enc setTexture:req.colour atIndex:0];
+    [enc setTexture:warp_colour atIndex:0];
     [enc setTexture:req.depth atIndex:1];
     [enc setTexture:(req.prev_colour ? req.prev_colour : impl_->dummy_tex) atIndex:2];
     [enc setTexture:impl_->vm_mask[slot] atIndex:3];
@@ -400,7 +406,7 @@ void MetalWarpEngine::encode_osd(id<MTLCommandBuffer> cmdBuf, id<MTLTexture> tar
         uint32_t origin[2];
         uint32_t scale;
         uint32_t num_chars;
-        uint32_t chars[64];
+        uint32_t chars[96];
     } osd{};
 
     uint32_t scale = (target.width >= 3000) ? 3u : 2u;
@@ -408,7 +414,7 @@ void MetalWarpEngine::encode_osd(id<MTLCommandBuffer> cmdBuf, id<MTLTexture> tar
     osd.origin[1] = 24u;
     osd.scale     = scale;
     uint32_t n = 0;
-    for (; ascii_text[n] && n < 64; ++n) {
+    for (; ascii_text[n] && n < 96; ++n) {
         char c = ascii_text[n];
         if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');
         osd.chars[n] = static_cast<uint32_t>(static_cast<uint8_t>(c));

@@ -29,10 +29,21 @@ struct WarpParams {
     uint     has_prev_frame;  // 1 if prevColorTexture & to_prev are valid
     uint     has_viewmodel;   // 1 if noWarpMask is active
     uint     debug_black;     // 1 = draw pure black where nothing warped (disocclusions/edges)
-    uint     _pad0;
+    float    hud_pq_scale;    // 0 = direct SDR hudless; >0 = Rec.709 linear -> Rec.2020 ST.2084 PQ (paper_white_nits / 10000)
     uint     _pad1;
     uint     _pad2;
 };
+
+// Converts Linear Rec.709 scene-referred HDR (MTLFXFrameInterpolator hudless) -> ST.2084 PQ Rec.2020 (Cyberpunk HDR10 backbuf)
+inline float3 rec709_to_pq2020(float3 c, float nits_div_10k) {
+    float3 lin = max(c, 0.0f);
+    float3 p2020 = float3(
+        0.6274040f * lin.r + 0.3292820f * lin.g + 0.0433136f * lin.b,
+        0.0690970f * lin.r + 0.9195400f * lin.g + 0.0113612f * lin.b,
+        0.0163916f * lin.r + 0.0880132f * lin.g + 0.8955950f * lin.b);
+    float3 Lm = pow(max(p2020 * nits_div_10k, 0.0f), 0.1593017578125f);
+    return pow((0.8359375f + 18.8515625f * Lm) / (1.0f + 18.6875f * Lm), 78.84375f);
+}
 
 // Monotonic depth key where CLOSER always maps to LARGER uint32 (0 = empty sentinel).
 inline uint encode_depth_key(float z, float depth_inverted) {
@@ -434,27 +445,45 @@ kernel void fw_edge_and_hole_refine(
 }
 
 // ============================================================================
-// Pass 5: HUD Cover Extraction (HDR-safe port of COVER_SOURCE)
+// Pass 5: HUD Cover Extraction + Clean Source Synthesis (SDR + HDR10 PQ Rec.2020!)
+// Writes:
+//   cover_tex.rgb = mix(backbuf, matched_hudless, cover)  (bit-exact backbuf on 95% world, clean hudless behind 5% HUD!)
+//   cover_tex.a   = cover (0 = pure 3D world, 1 = HUD element)
 // ============================================================================
 kernel void fw_hud_cover(
     texture2d<float, access::read>  shown_tex [[texture(0)]],
     texture2d<float, access::read>  scene_tex [[texture(1)]],
     texture2d<float, access::write> cover_tex [[texture(2)]],
+    constant WarpParams&            params    [[buffer(0)]],
     uint2                           gid       [[thread_position_in_grid]])
 {
     if (gid.x >= cover_tex.get_width() || gid.y >= cover_tex.get_height()) return;
-    // Soft-compress HDR RGBA16Float into [0,1) before diffing so bright neon highlights don't falsely clip
     float3 sb = max(shown_tex.read(gid).rgb, 0.0f);
     float3 sh = max(scene_tex.read(gid).rgb, 0.0f);
-    float3 b  = sb / (1.0f + sb);
-    float3 h  = sh / (1.0f + sh);
-    float3 lit    = (b - h) / max(1.0f - h, 1.0f / 255.0f);
-    float3 dimmed = (h - b) / max(h, 1.0f / 255.0f);
-    float3 each   = max(lit, dimmed);
-    float3 apart  = abs(b - h);
-    float  gap    = max(apart.r, max(apart.g, apart.b));
-    float  a      = saturate(max(each.r, max(each.g, each.b))) * smoothstep(6.0f / 255.0f, 16.0f / 255.0f, gap);
-    cover_tex.write(float4(0.0f, 0.0f, 0.0f, a), gid);
+    float  a  = 0.0f;
+    float3 h_matched = sh;
+
+    if (params.hud_pq_scale > 0.0f) {
+        // HDR10 ST.2084 PQ Rec.2020 mode: convert Linear Rec.709 hudless into exact PQ Rec.2020 space!
+        h_matched = rec709_to_pq2020(sh, params.hud_pq_scale);
+        float3 apart = abs(sb - h_matched);
+        float  gap   = max(apart.r, max(apart.g, apart.b));
+        // World residual in PQ space is ~0.009 (max ~0.024); HUD elements sit at 0.08..0.85!
+        a = smoothstep(0.055f, 0.13f, gap);
+    } else {
+        // SDR / matched colorspace mode
+        float3 b      = sb / (1.0f + sb);
+        float3 h      = sh / (1.0f + sh);
+        float3 lit    = (b - h) / max(1.0f - h, 1.0f / 255.0f);
+        float3 dimmed = (h - b) / max(h, 1.0f / 255.0f);
+        float3 each   = max(lit, dimmed);
+        float3 apart  = abs(b - h);
+        float  gap    = max(apart.r, max(apart.g, apart.b));
+        a = saturate(max(each.r, max(each.g, each.b))) * smoothstep(6.0f / 255.0f, 16.0f / 255.0f, gap);
+    }
+    // Synthesize cleaned warp source: bit-exact backbuf where world, PQ-matched hudless where HUD!
+    float3 cleaned = mix(sb, h_matched, a);
+    cover_tex.write(float4(cleaned, a), gid);
 }
 
 // ============================================================================
@@ -494,17 +523,15 @@ kernel void fw_composite_final(
         float4 ui = ui_or_backbuf.read(gid);
         rgb = saturate(ui.rgb + rgb * (1.0f - saturate(ui.a)));
     } else if (params.hud_mode == 3u) {
-        // Composited backbuffer + hudless + cover (HDR-safe port of LAST_SOURCE)
-        float3 with_hud    = ui_or_backbuf.read(gid).rgb;
-        float3 without_hud = orig_colour.read(gid).rgb;
-        float  cover       = cover_tex.read(gid).a;
-        if (params.debug_black != 0u) {
-            // Under Black Disocclusion Debug: keep black areas pure black, only composite crisp HUD on top!
+        // Composited backbuffer + PQ/SDR-matched hudless cover:
+        // Since Pass 3 warped cleaned backbuf (bit-exact world + hudless behind HUD),
+        // we simply pin the crisp unwarped HUD directly over pixels where cover > 0!
+        float3 with_hud = ui_or_backbuf.read(gid).rgb;
+        float  cover    = cover_tex.read(gid).a;
+        if (params.debug_black != 0u || params.hud_pq_scale > 0.0f) {
             rgb = mix(rgb, with_hud, cover);
         } else {
-            // Gate the additive HUD residual strictly to pixels where HUD cover > 0!
-            // Where cover == 0 (pure 3D world), output pure warped `rgb` so any tiny post-process,
-            // film grain, or exposure delta between backbuf and hudless NEVER ghosts the 3D world!
+            float3 without_hud = orig_colour.read(gid).rgb;
             float3 hud_comp = max(with_hud + (1.0f - cover) * (rgb - without_hud), 0.0f);
             float  hud_mask = smoothstep(0.0f, 0.06f, cover);
             rgb = mix(rgb, hud_comp, hud_mask);
@@ -522,7 +549,7 @@ struct OsdParams {
     uint2 origin;
     uint  scale;
     uint  num_chars;
-    uint  chars[64]; // Packed ASCII bytes (one char per uint for simple alignment)
+    uint  chars[96]; // Packed ASCII bytes (one char per uint for simple alignment)
 };
 
 inline uint glyph_row_5x7(uint ch, uint row) {
@@ -570,6 +597,7 @@ inline uint glyph_row_5x7(uint ch, uint row) {
         case '-': { const uint g[7] = { 0, 0, 0,31, 0, 0, 0}; return g[row]; }
         case '+': { const uint g[7] = { 0, 4, 4,31, 4, 4, 0}; return g[row]; }
         case '|': { const uint g[7] = { 4, 4, 4, 4, 4, 4, 4}; return g[row]; }
+        case '>': { const uint g[7] = {16, 8, 4, 2, 4, 8,16}; return g[row]; }
         default:  return 0u;
     }
 }

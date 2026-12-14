@@ -80,12 +80,12 @@ case "$1" in
         ;;
 
     4|extra-240)
-        echo "[Bundle 4: extra-240] Extra Frames 240 FPS click-through HDR-matched overlay (FG Warp OFF)"
+        echo "[Bundle 4: extra-240] Extra Frames 240 FPS HDR10-matched overlay + FG Warp ON + HDR PQ HUD Pin"
         export FRAMEWARP_DIAG_LOG="$OUT_DIR/04_extra_240.log"
         export FRAMEWARP_HUD_PRESERVE=1
         export FRAMEWARP_LOW_LATENCY=1
         export FRAMEWARP_MATCH_ACCEL=1
-        export FRAMEWARP_FG_WARP=0
+        export FRAMEWARP_FG_WARP=1
         export FRAMEWARP_EXTRA_FPS=240
         export FRAMEWARP_DISABLE_PHASE4=1
         exec "$ROOT_DIR/scripts/launch_cp2077.sh"

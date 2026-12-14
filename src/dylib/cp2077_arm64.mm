@@ -631,18 +631,31 @@ bool CyberpunkARM64Hooks::match_handed_by_w2v(const simd::float4x4& w2v, DrawAhe
 
     std::lock_guard<std::mutex> lk(impl_->mtx);
     uint64_t total = impl_->handed_count;
+    // Find the EXACT best-matching HandedEntry (prevents loose dot>0.9998 from matching an older frame
+    // during slow pans and causing backward ref_mx / bouncing!).
+    double best_score = 0.0;
+    const HandedEntry* best_he = nullptr;
     for (uint64_t n = 0; n < Impl::kHandedSlots && n < total; ++n) {
         const HandedEntry& he = impl_->handed[(total - 1 - n) % Impl::kHandedSlots];
         if (!he.valid) continue;
-        if (dot(he.drawn.fwd, w_fwd) > 0.9998 && dot(he.drawn.right, w_right) > 0.9998) {
-            out.lead_yaw   = he.lead_yaw;
-            out.lead_pitch = he.lead_pitch;
-            out.read_mx    = he.read_mx;
-            out.read_my    = he.read_my;
-            out.handed_us  = he.handed_us;
-            out.valid      = true;
-            return true;
+        double df = dot(he.drawn.fwd, w_fwd);
+        double dr = dot(he.drawn.right, w_right);
+        if (df > 0.99998 && dr > 0.99998) {
+            double score = df + dr;
+            if (score > best_score) {
+                best_score = score;
+                best_he = &he;
+            }
         }
+    }
+    if (best_he) {
+        out.lead_yaw   = best_he->lead_yaw;
+        out.lead_pitch = best_he->lead_pitch;
+        out.read_mx    = best_he->read_mx;
+        out.read_my    = best_he->read_my;
+        out.handed_us  = best_he->handed_us;
+        out.valid      = true;
+        return true;
     }
     return false;
 }

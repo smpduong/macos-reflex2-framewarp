@@ -319,6 +319,7 @@ void ExtraFramesOverlay::Impl::worker_loop() {
             req.prev_colour      = snap.has_prev ? snap.prev_colour : nil;
             req.ui_or_backbuf    = snap.ui_or_backbuf;
             req.hud_mode         = snap.hud_mode;
+            req.hud_pq_scale     = snap.hud_pq_scale;
             req.matrices         = mats;
             req.depth_inverted   = snap.depth_inverted;
             req.near_plane       = snap.near_plane;

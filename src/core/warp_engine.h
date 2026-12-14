@@ -19,6 +19,7 @@ enum class HudMode : uint32_t {
     SeparateStraight = 1,  // Separate RGBA UI texture (straight alpha, e.g. MetalFX uiTexture)
     SeparatePremul   = 2,  // Separate RGBA UI texture (premultiplied alpha)
     CompositedCover  = 3,  // Backbuffer (with HUD) + Hudless scene -> cover extracted & composited last
+    SeparateUiMask   = 4,  // Backbuffer (with HDR HUD) + separate transparent UI mask (RGBA8_sRGB) -> 100% HDR-exact!
 };
 
 #ifdef __OBJC__

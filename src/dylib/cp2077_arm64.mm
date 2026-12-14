@@ -391,18 +391,22 @@ static void* detour_set_frame_camera(void* frame, void* camera) {
 
         if (allow_ahead && ahead_us > 0.0) {
             double ahead_s = ahead_us * 1e-6;
-            // Combine already-arrived unconsumed counts (known, zero error!) + zero-overshoot velocity projection
+            // Zero-overshoot Draw Ahead:
+            // Do NOT double-count unconsumed_x + full reach velocity (which overshot on deceleration and caused
+            // backward warp bounce!). Use exact already-arrived unconsumed_x + conservative velocity projection
+            // strictly capped at +/- 4.0 deg yaw / +/- 3.0 deg pitch (safe with MetalFX optical flow!).
             double unconsumed_x = impl->has_look_read ? double(cur_mx - read_mx) : 0.0;
             double unconsumed_y = impl->has_look_read ? double(cur_my - read_my) : 0.0;
-            double pred_x = unconsumed_x + impl->smooth_vx * ahead_s;
-            double pred_y = unconsumed_y + impl->smooth_vy * ahead_s;
+            double vel_x = impl->smooth_vx * ahead_s * 0.65;
+            double vel_y = impl->smooth_vy * ahead_s * 0.65;
+            double pred_x = (std::fabs(vel_x) > std::fabs(unconsumed_x)) ? vel_x : unconsumed_x;
+            double pred_y = (std::fabs(vel_y) > std::fabs(unconsumed_y)) ? vel_y : unconsumed_y;
 
-            // Cap Draw Ahead to +/- 8 deg yaw / +/- 6 deg pitch so fast flicks never overshoot on stop!
             if (std::fabs(rpc_x) > 1e-6) {
-                lead_yaw = std::clamp(pred_x * rpc_x, -0.14, 0.14);
+                lead_yaw = std::clamp(pred_x * rpc_x, -0.070, 0.070);
             }
             if (std::fabs(rpc_y) > 1e-6) {
-                lead_pitch = std::clamp(pred_y * rpc_y, -0.10, 0.10);
+                lead_pitch = std::clamp(pred_y * rpc_y, -0.052, 0.052);
             }
             if (impl->cfg->controller_enabled.load(std::memory_order_relaxed) &&
                 (std::fabs(impl->look.stick_speed_yaw) > 1e-5 || std::fabs(impl->look.stick_speed_pitch) > 1e-5)) {

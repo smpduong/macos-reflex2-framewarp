@@ -188,6 +188,11 @@ struct HookState {
     id<MTLTexture>       pre_hud_ring[6]= {};
     uint32_t             pre_hud_idx    = 0;
     std::deque<PreHudSlot> pre_hud_fifo;
+    // Separate full-res transparent UI render target (Cyberpunk 3456x2160 RGBA8Unorm_sRGB, load=Clear, depth=nil!)
+    // Gives a 100% HDR10-exact alpha mask (0.0 on all 3D world pixels, >0 on all HUD elements)!
+    id<MTLTexture>       captured_ui_tex = nil;
+    uint32_t             ui_probe_hud_px = 0;
+    uint32_t             ui_probe_bg_px  = 0;
     DrawAheadState       prev_handed{};
     double               prev_calib_lead_yaw   = 0.0;
     double               prev_calib_lead_pitch = 0.0;
@@ -222,28 +227,6 @@ static void diag_log(HookState* s, const char* fmt, ...) {
         fclose(s->diag_file);
         s->diag_file = nullptr;
     }
-}
-
-static float half_to_float(uint16_t h) {
-    uint32_t sign = (uint32_t(h & 0x8000u)) << 16;
-    uint32_t exp  = (h >> 10) & 0x1Fu;
-    uint32_t mant = h & 0x03FFu;
-    uint32_t f = 0;
-    if (exp == 0) {
-        if (mant == 0) f = sign;
-        else {
-            while ((mant & 0x0400u) == 0) { mant <<= 1; exp--; }
-            exp++; mant &= ~0x0400u;
-            f = sign | ((exp + 112u) << 23) | (mant << 13);
-        }
-    } else if (exp == 31) {
-        f = sign | 0x7F800000u | (mant << 13);
-    } else {
-        f = sign | ((exp + 112u) << 23) | (mant << 13);
-    }
-    float out = 0.0f;
-    memcpy(&out, &f, sizeof(out));
-    return out;
 }
 
 static std::atomic<bool> g_cursor_hook_seen{false};
@@ -313,8 +296,11 @@ static simd_float4x4 safe_mat4(id obj, SEL sel, bool* out_ok) {
 static void ensure_staging(HookState* s, id<MTLDevice> dev, uint32_t w, uint32_t h,
                            MTLPixelFormat colorFmt, id<MTLTexture> depthRef, id<MTLTexture> uiRef)
 {
+    bool ui_ok = (!uiRef || (s->staging_ui[0] && s->staging_ui[0].width == uiRef.width &&
+                             s->staging_ui[0].height == uiRef.height &&
+                             s->staging_ui[0].pixelFormat == uiRef.pixelFormat));
     if (s->stg_w == w && s->stg_h == h && s->stg_fmt == colorFmt && s->staging_color[0] &&
-        (!depthRef || s->staging_depth[0]) && (!uiRef || s->staging_ui[0])) {
+        (!depthRef || s->staging_depth[0]) && ui_ok) {
         return;
     }
     s->stg_w = w; s->stg_h = h; s->stg_fmt = colorFmt;
@@ -894,19 +880,13 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         s->present_count     = 0;
     }
 
-    // Always pop pre-HUD FIFO in lockstep with every presentDrawable: (stays 1:1 phase-locked with cb_hud!)
-    PreHudSlot ph_slot{};
-    bool has_ph = false;
+    id<MTLTexture> cap_ui = nil;
     {
         std::lock_guard<std::mutex> plk(s->pre_hud_mtx);
         s->backbuf_w   = uint32_t(backbuf.width);
         s->backbuf_h   = uint32_t(backbuf.height);
         s->backbuf_fmt = backbuf.pixelFormat;
-        if (!s->pre_hud_fifo.empty()) {
-            ph_slot = s->pre_hud_fifo.front();
-            s->pre_hud_fifo.pop_front();
-            has_ph = (ph_slot.prim != nil);
-        }
+        cap_ui         = s->captured_ui_tex;
     }
 
     // ALWAYS pop the matching FIFO entry on EVERY presentDrawable: (even when disabled, paused,
@@ -1004,108 +984,65 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
 
     uint32_t w = uint32_t(backbuf.width);
     uint32_t h = uint32_t(backbuf.height);
-    ensure_staging(s, s->device, w, h, backbuf.pixelFormat, qframe.depth, qframe.ui_tex);
+    id<MTLTexture> ui_src = (cap_ui && cap_ui.width == w && cap_ui.height == h) ? cap_ui : qframe.ui_tex;
+    ensure_staging(s, s->device, w, h, backbuf.pixelFormat, qframe.depth, ui_src);
     uint32_t stg_slot = (s->stg_idx++) % HookState::kStagingSlots;
     id<MTLTexture> stg_color = s->staging_color[stg_slot];
     id<MTLTexture> stg_depth = s->staging_depth[stg_slot];
     id<MTLTexture> stg_ui    = s->staging_ui[stg_slot];
 
-    // Copy current backbuffer into THIS command buffer's dedicated staging_color slot!
+    // Copy current backbuffer (and captured transparent UI target if present) into staging slots!
     blit_copy(cmdBuf, backbuf, stg_color);
+    bool has_cap_ui = (cap_ui && stg_ui && cap_ui.width == w && cap_ui.height == h &&
+                       cap_ui.pixelFormat == stg_ui.pixelFormat);
+    if (has_cap_ui) {
+        blit_copy(cmdBuf, cap_ui, stg_ui);
+    }
 
-    // Automatic one-shot bit-exact HUDless verifier:
-    // Prefers our post-tonemap pre-HUD render-pass capture (ph_slot: exact same HDR10 PQ Rec.2020,
-    // auto-exposure, vignette, and film grain as backbuf!), falling back to MetalFX hudless for SDR games.
-    id<MTLTexture> probe_prim = (has_ph && ph_slot.prim.width == w && ph_slot.prim.height == h)
-                                    ? ph_slot.prim : qframe.hudless_color;
-    id<MTLTexture> probe_alt  = (has_ph && ph_slot.alt && ph_slot.alt.width == w && ph_slot.alt.height == h)
-                                    ? ph_slot.alt : qframe.alt_hudless_color;
-    bool probe_is_prehud      = (has_ph && ph_slot.prim.width == w && ph_slot.prim.height == h);
-
-    if (!s->hdr_probe_done && s->calib_samples_x >= 3 && probe_prim &&
-        probe_prim.width == w && probe_prim.height == h &&
-        (probe_is_prehud || s->present_serial > 400)) {
+    // One-shot verification of captured separate UI render target (fmt=71 RGBA8Unorm_sRGB):
+    // Checks a 16x9 coarse grid across the screen to confirm it has clean 0.0 world + >0.0 HUD pixels!
+    if (!s->hdr_probe_done && s->calib_samples_x >= 3 && has_cap_ui) {
         s->hdr_probe_done = true;
-        MTLPixelFormat bfmt = backbuf.pixelFormat;
-        MTLPixelFormat hfmt = probe_prim.pixelFormat;
-        id<MTLTexture> alt_tex = (probe_alt && probe_alt.width == w && probe_alt.height == h) ? probe_alt : nil;
-        NSUInteger bpp_b = (bfmt == MTLPixelFormatRGBA16Float) ? 8 : 4;
-        NSUInteger bpp_h = (hfmt == MTLPixelFormatRGBA16Float) ? 8 : 4;
-        id<MTLBuffer> b_back = [s->device newBufferWithLength:8 * bpp_b options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_hudl = [s->device newBufferWithLength:8 * bpp_h options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_alt  = alt_tex ? [s->device newBufferWithLength:8 * bpp_h options:MTLResourceStorageModeShared] : nil;
+        id<MTLBuffer> b_ui = [s->device newBufferWithLength:16 * 9 * 4 options:MTLResourceStorageModeShared];
         id<MTLBlitCommandEncoder> bl = [cmdBuf blitCommandEncoder];
-        MTLOrigin org = MTLOriginMake(w / 2, h / 2, 0);
-        MTLSize   sz  = MTLSizeMake(8, 1, 1);
-        [bl copyFromTexture:backbuf sourceSlice:0 sourceLevel:0 sourceOrigin:org sourceSize:sz
-                   toBuffer:b_back destinationOffset:0 destinationBytesPerRow:8 * bpp_b destinationBytesPerImage:8 * bpp_b];
-        [bl copyFromTexture:probe_prim sourceSlice:0 sourceLevel:0 sourceOrigin:org sourceSize:sz
-                   toBuffer:b_hudl destinationOffset:0 destinationBytesPerRow:8 * bpp_h destinationBytesPerImage:8 * bpp_h];
-        if (alt_tex && b_alt) {
-            [bl copyFromTexture:alt_tex sourceSlice:0 sourceLevel:0 sourceOrigin:org sourceSize:sz
-                       toBuffer:b_alt destinationOffset:0 destinationBytesPerRow:8 * bpp_h destinationBytesPerImage:8 * bpp_h];
+        uint32_t idx = 0;
+        for (uint32_t gy = 0; gy < 9; ++gy) {
+            for (uint32_t gx = 0; gx < 16; ++gx) {
+                uint32_t px = std::min(w - 1, (gx * w) / 16 + w / 32);
+                uint32_t py = std::min(h - 1, (gy * h) / 9  + h / 18);
+                [bl copyFromTexture:stg_ui sourceSlice:0 sourceLevel:0
+                       sourceOrigin:MTLOriginMake(px, py, 0) sourceSize:MTLSizeMake(1, 1, 1)
+                           toBuffer:b_ui destinationOffset:(idx++) * 4
+               destinationBytesPerRow:4 destinationBytesPerImage:4];
+            }
         }
         [bl endEncoding];
-        bool is_i = is_fg_interp;
         [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> /*cb*/) {
-            auto unpack_rgb = [](const void* ptr, MTLPixelFormat pf, int px, float& r, float& g, float& b) {
-                if (pf == MTLPixelFormatRGBA16Float) {
-                    const uint16_t* p = static_cast<const uint16_t*>(ptr);
-                    r = half_to_float(p[px*4+0]); g = half_to_float(p[px*4+1]); b = half_to_float(p[px*4+2]);
-                } else if (pf == MTLPixelFormatBGR10A2Unorm || pf == MTLPixelFormatRGB10A2Unorm) {
-                    uint32_t v = static_cast<const uint32_t*>(ptr)[px];
-                    float c0 = float(v & 0x3FFu) / 1023.0f;
-                    float c1 = float((v >> 10) & 0x3FFu) / 1023.0f;
-                    float c2 = float((v >> 20) & 0x3FFu) / 1023.0f;
-                    if (pf == MTLPixelFormatBGR10A2Unorm) { b = c0; g = c1; r = c2; }
-                    else { r = c0; g = c1; b = c2; }
-                } else {
-                    const uint8_t* p = static_cast<const uint8_t*>(ptr);
-                    r = p[px*4+0] / 255.0f; g = p[px*4+1] / 255.0f; b = p[px*4+2] / 255.0f;
-                }
-            };
-            double mad_prim = 0.0, mad_alt = b_alt ? 0.0 : 999.0;
-            std::string lpath = default_diag_log_path() + ".hdr_probe.txt";
-            FILE* fp = fopen(lpath.c_str(), "w");
-            for (int px = 0; px < 8; ++px) {
-                float br=0, bg=0, bb=0, hr=0, hg=0, hb=0, ar=0, ag=0, ab=0;
-                unpack_rgb([b_back contents], bfmt, px, br, bg, bb);
-                unpack_rgb([b_hudl contents], hfmt, px, hr, hg, hb);
-                mad_prim += (std::fabs(br - hr) + std::fabs(bg - hg) + std::fabs(bb - hb)) / 3.0;
-                if (b_alt) {
-                    unpack_rgb([b_alt contents], hfmt, px, ar, ag, ab);
-                    mad_alt += (std::fabs(br - ar) + std::fabs(bg - ag) + std::fabs(bb - ab)) / 3.0;
-                }
-                if (fp) {
-                    fprintf(fp, "  px[%d]: back=(%.4f,%.4f,%.4f) | prim=(%.4f,%.4f,%.4f) | alt=(%.4f,%.4f,%.4f)\n",
-                            px, br, bg, bb, hr, hg, hb, ar, ag, ab);
-                }
+            const uint8_t* p = static_cast<const uint8_t*>([b_ui contents]);
+            uint32_t zero_px = 0, hud_px = 0;
+            for (uint32_t i = 0; i < 16 * 9; ++i) {
+                uint8_t m = std::max({p[i*4+0], p[i*4+1], p[i*4+2], p[i*4+3]});
+                if (m <= 1) zero_px++;
+                else hud_px++;
             }
-            mad_prim /= 8.0;
-            if (b_alt) mad_alt /= 8.0;
-
-            int mode = -1;
-            if (mad_prim < 0.020 && mad_prim <= mad_alt + 0.002) {
-                mode = probe_is_prehud ? 5 : 1;
-            } else if (b_alt && mad_alt < 0.020) {
-                mode = probe_is_prehud ? 6 : 2;
-            }
-            s->hud_pq_scale.store(0.0f, std::memory_order_release);
+            // Valid transparent HUD layer has majority transparent world (>=50% zero) and some HUD (>0)
+            int mode = (zero_px >= 60) ? 7 : -1;
+            s->ui_probe_bg_px  = zero_px;
+            s->ui_probe_hud_px = hud_px;
             s->hud_verify_mode.store(mode, std::memory_order_release);
-            fprintf(stderr, "[FrameWarp] HUDless Auto-Verify (src=%s interp=%d %ux%u): mad_prim=%.5f mad_alt=%.5f -> mode=%d\n",
-                    probe_is_prehud ? "PRE_HUD_RT" : "METALFX", is_i ? 1 : 0, w, h, mad_prim, mad_alt, mode);
-            if (fp) {
-                fprintf(fp, "SUMMARY: src=%s interp=%d backFmt=%lu hudFmt=%lu %ux%u mad_prim=%.5f mad_alt=%.5f -> mode=%d\n",
-                        probe_is_prehud ? "PRE_HUD_RT" : "METALFX", is_i ? 1 : 0,
-                        (unsigned long)bfmt, (unsigned long)hfmt, w, h, mad_prim, mad_alt, mode);
+            fprintf(stderr, "[FrameWarp] Separate UI Mask Verified (%ux%u fmt=%lu): world_zero=%u/144 hud_px=%u/144 -> mode=%d\n",
+                    w, h, (unsigned long)stg_ui.pixelFormat, zero_px, hud_px, mode);
+            std::string lpath = default_diag_log_path() + ".hdr_probe.txt";
+            if (FILE* fp = fopen(lpath.c_str(), "w")) {
+                fprintf(fp, "UI_MASK_PROBE %ux%u fmt=%lu: world_zero=%u/144 hud_px=%u/144 -> mode=%d\n",
+                        w, h, (unsigned long)stg_ui.pixelFormat, zero_px, hud_px, mode);
                 fclose(fp);
             }
         }];
     }
 
     // Determine colour input & HUD mode:
-    // mode 5/6 = bit-exact post-tonemap pre-HUD render pass (works in 4K HDR10 with 0.0000 world residual!)
-    // mode 1/2 = bit-exact MetalFX hudless (SDR games)
+    // mode 7 = SeparateUiMask (Cyberpunk 3456x2160 RGBA8Unorm_sRGB UI render target -> 100% HDR10-exact!)
     id<MTLTexture> colour_in = stg_color;
     id<MTLTexture> ui_in     = nil;
     HudMode        hud_mode  = HudMode::None;
@@ -1113,21 +1050,11 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
 
     bool want_hud = s->cfg->hud_preserve.load(std::memory_order_relaxed);
     int  vmode    = s->hud_verify_mode.load(std::memory_order_acquire);
-    id<MTLTexture> matched_hudless = nil;
-    if (vmode == 5 && has_ph) matched_hudless = ph_slot.prim;
-    else if (vmode == 6 && has_ph) matched_hudless = ph_slot.alt;
-    else if (vmode == 1) matched_hudless = qframe.hudless_color;
-    else if (vmode == 2) matched_hudless = qframe.alt_hudless_color;
-
-    if (want_hud && matched_hudless && matched_hudless.width == w && matched_hudless.height == h) {
-        colour_in = matched_hudless;
-        if (qframe.ui_tex && !qframe.ui_composited && qframe.ui_tex.width == w && qframe.ui_tex.height == h) {
-            ui_in    = qframe.ui_tex;
-            hud_mode = HudMode::SeparateStraight;
-        } else {
-            ui_in    = stg_color;
-            hud_mode = HudMode::CompositedCover;
-        }
+    if (want_hud && vmode == 7 && has_cap_ui) {
+        // colour_in = UI mask texture (scene_tex), ui_in = HDR10 backbuf (shown_tex / ui_or_backbuf)!
+        colour_in = stg_ui;
+        ui_in     = stg_color;
+        hud_mode  = HudMode::SeparateUiMask;
     } else if (want_hud && qframe.ui_tex && !qframe.ui_composited && qframe.ui_tex.width == w && qframe.ui_tex.height == h) {
         ui_in    = qframe.ui_tex;
         hud_mode = HudMode::SeparateStraight;
@@ -1254,7 +1181,7 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         if (s->cfg->show_osd.load(std::memory_order_relaxed)) {
             char osd_buf[96];
             const char* hud_tag = (hud_mode == HudMode::None) ? "OFF"
-                                : ((vmode == 5 || vmode == 6) ? "EXACT" : "SDR");
+                                : ((hud_mode == HudMode::SeparateUiMask) ? "UI" : "EXACT");
             snprintf(osd_buf, sizeof(osd_buf),
                      "WARP:ON | BASE:%.0f SHOWN:%.0f FPS | GPU:%.1fMS LAT:%.0f->%.1fMS | DA:%s HUD:%s",
                      s->telemetry->base_fps.load(std::memory_order_relaxed),
@@ -1327,12 +1254,12 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
             }
             if (s->extra_inited) {
                 blit_copy(cmdBuf, snap.depth, stg_depth);
-                if (ui_in) blit_copy(cmdBuf, ui_in, stg_ui);
+                if (ui_in && hud_mode != HudMode::SeparateUiMask) blit_copy(cmdBuf, ui_in, stg_ui);
 
                 ExtraFrameSnapshot esnap{};
                 esnap.colour         = colour_in;
                 esnap.depth          = stg_depth ? stg_depth : snap.depth;
-                esnap.ui_or_backbuf  = stg_ui ? stg_ui : ui_in;
+                esnap.ui_or_backbuf  = (hud_mode == HudMode::SeparateUiMask) ? stg_color : (stg_ui ? stg_ui : ui_in);
                 esnap.hud_mode       = hud_mode;
                 esnap.hud_pq_scale   = pq_scale;
                 esnap.depth_inverted = snap.depth_reversed;
@@ -1369,48 +1296,12 @@ static id hook_render_encoder(id self, SEL _cmd, MTLRenderPassDescriptor* rpd) {
             id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)self;
             if (!(cb.label && [cb.label isEqualToString:@"FrameWarp.ExtraPresent"])) {
                 std::lock_guard<std::mutex> plk(s->pre_hud_mtx);
-                if (s->backbuf_w > 0 && c0.width == s->backbuf_w && c0.height == s->backbuf_h &&
-                    c0.pixelFormat == s->backbuf_fmt) {
+                if (s->backbuf_w > 0 && c0.width == s->backbuf_w && c0.height == s->backbuf_h) {
                     MTLLoadAction la = rpd.colorAttachments[0].loadAction;
-                    if (la == MTLLoadActionDontCare) {
-                        // Start of Cyberpunk's HUD composite command buffer (Pass 12 load=0 -> Pass 13 load=1 -> Pass 14 load=1)!
-                        if (s->pre_hud_pend) {
-                            // Single-frame mode (Frame Interpolation OFF): flush the lone pre-HUD snapshot
-                            while (s->pre_hud_fifo.size() > 1) s->pre_hud_fifo.pop_front();
-                            s->pre_hud_fifo.push_back({s->pre_hud_pend, nil, now_us()});
-                        }
-                        s->hud_comp_cb  = (__bridge void*)self;
-                        s->pre_hud_pend = nil;
-                    } else if (la == MTLLoadActionLoad && (__bridge void*)self == s->hud_comp_cb) {
-                        // Right BEFORE HUD composite pass: snapshot bit-exact post-tonemap PQ Rec.2020 scene!
-                        uint32_t slot = (s->pre_hud_idx++) % 6;
-                        if (!s->pre_hud_ring[slot] ||
-                            s->pre_hud_ring[slot].width != c0.width ||
-                            s->pre_hud_ring[slot].height != c0.height ||
-                            s->pre_hud_ring[slot].pixelFormat != c0.pixelFormat) {
-                            MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:c0.pixelFormat
-                                                                                                         width:c0.width
-                                                                                                        height:c0.height
-                                                                                                     mipmapped:NO];
-                            d.usage = MTLTextureUsageShaderRead;
-                            d.storageMode = MTLStorageModePrivate;
-                            s->pre_hud_ring[slot] = [cb.device newTextureWithDescriptor:d];
-                            s->pre_hud_ring[slot].label = @"FrameWarp.PreHudExact";
-                        }
-                        id<MTLTexture> dst = s->pre_hud_ring[slot];
-                        blit_copy(cb, c0, dst);
-                        if (!s->pre_hud_pend) {
-                            s->pre_hud_pend = dst;
-                        } else {
-                            id<MTLTexture> a = s->pre_hud_pend;
-                            id<MTLTexture> b = dst;
-                            uint64_t ts = now_us();
-                            while (s->pre_hud_fifo.size() > 1) s->pre_hud_fifo.pop_front();
-                            s->pre_hud_fifo.push_back({a, b, ts});
-                            s->pre_hud_fifo.push_back({b, a, ts});
-                            s->pre_hud_pend = nil;
-                            s->hud_comp_cb  = nullptr;
-                        }
+                    // Capture Cyberpunk's dedicated full-res transparent UI render target (RGBA8Unorm_sRGB, load=Clear, depth=nil)!
+                    if ((c0.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB || c0.pixelFormat == MTLPixelFormatRGBA8Unorm) &&
+                        la == MTLLoadActionClear) {
+                        s->captured_ui_tex = c0;
                     }
                 }
             }

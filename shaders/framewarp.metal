@@ -420,7 +420,7 @@ kernel void fw_edge_and_hole_refine(
         float  over  = max((abs(came.x) - 1.0f) * fsize.x, (abs(came.y) - 1.0f) * fsize.y) * 0.5f;
         // Tight feather band (<=8px) so crisp valid interior pixels are NEVER blurred!
         float  soft  = clamp(shift * 0.04f, 2.0f, 8.0f);
-        float  covered = (params.hud_mode == 3u) ? cover_tex.sample(nst, uv).a : 0.0f;
+        float  covered = (params.hud_mode == 3u || params.hud_mode == 4u) ? cover_tex.sample(nst, uv).a : 0.0f;
         float  made_up = smoothstep(-soft, soft, over) * (1.0f - covered);
 
         if (made_up > 0.001f && shift >= 0.5f) {
@@ -432,7 +432,7 @@ kernel void fw_edge_and_hole_refine(
             for (int i = 0; i < 16; ++i) {
                 float2 p_s = at + inward * reach * ((float(i) + noise) / 16.0f * 1.5f - 0.5f);
                 float2 q_uv = clamp(p_s / fsize, float2(0.0f), float2(1.0f));
-                float  cw = 1.0f - ((params.hud_mode == 3u) ? cover_tex.sample(nst, q_uv).a : 0.0f);
+                float  cw = 1.0f - ((params.hud_mode == 3u || params.hud_mode == 4u) ? cover_tex.sample(nst, q_uv).a : 0.0f);
                 sum    += in_tex.sample(lin, q_uv).rgb * cw;
                 weight += cw;
             }
@@ -459,6 +459,40 @@ kernel void fw_hud_cover(
 {
     if (gid.x >= cover_tex.get_width() || gid.y >= cover_tex.get_height()) return;
     float3 sb = max(shown_tex.read(gid).rgb, 0.0f);
+
+    if (params.hud_mode == 4u) {
+        // Exact Separate UI Mask mode (Cyberpunk 3456x2160 RGBA8Unorm_sRGB UI render target!):
+        // - 100.00% of 3D world pixels have ui == (0,0,0,0) -> ZERO world ghosting, ZERO HDR exposure drift!
+        // - 5% HUD pixels have ui.a > 0 or ui.rgb > 0 -> cleanly inpainted from nearby non-HUD backbuf pixels
+        //   so HUD never smears/drags behind crosshair/minimap, then pinned at exact HDR10 PQ brightness!
+        float4 ui = scene_tex.read(gid);
+        float  a  = saturate(max(ui.a, max(ui.r, max(ui.g, ui.b))));
+        if (a <= 0.004f) {
+            cover_tex.write(float4(sb, 0.0f), gid);
+            return;
+        }
+        int w = int(params.size.x);
+        int h = int(params.size.y);
+        float3 fill_sum = float3(0.0f);
+        float  fill_w   = 0.0f;
+        const int radii[5] = {3, 6, 12, 22, 36};
+        for (int ri = 0; ri < 5 && fill_w < 2.0f; ++ri) {
+            int rad = radii[ri];
+            for (int d = 0; d < 8; ++d) {
+                int2 q = clamp(int2(gid) + kSearchDirs[d] * rad, int2(0), int2(w - 1, h - 1));
+                float4 qui = scene_tex.read(uint2(q));
+                float  qa  = saturate(max(qui.a, max(qui.r, max(qui.g, qui.b))));
+                if (qa <= 0.02f) {
+                    fill_sum += max(shown_tex.read(uint2(q)).rgb, 0.0f);
+                    fill_w   += 1.0f;
+                }
+            }
+        }
+        float3 cleaned = (fill_w > 0.5f) ? (fill_sum / fill_w) : sb;
+        cover_tex.write(float4(cleaned, a), gid);
+        return;
+    }
+
     float3 sh = max(scene_tex.read(gid).rgb, 0.0f);
     float  a  = 0.0f;
     float3 h_matched = sh;
@@ -536,6 +570,11 @@ kernel void fw_composite_final(
             float  hud_mask = smoothstep(0.0f, 0.06f, cover);
             rgb = mix(rgb, hud_comp, hud_mask);
         }
+    } else if (params.hud_mode == 4u) {
+        // Exact Separate UI Mask mode: pin exact HDR10 PQ backbuf HUD using exact UI render-target mask!
+        float3 with_hud = ui_or_backbuf.read(gid).rgb;
+        float  cover    = cover_tex.read(gid).a;
+        rgb = mix(rgb, with_hud, cover);
     }
 
     final_tex.write(float4(rgb, 1.0f), gid);

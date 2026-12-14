@@ -309,10 +309,11 @@ bool MetalWarpEngine::encode(id<MTLCommandBuffer> cmdBuf, const WarpRequest& req
     }
 
     // Optional: Extract HUD cover + synthesize clean warp source (bit-exact backbuf on 95% world,
-    // PQ/SDR-matched hudless behind 5% HUD) when CompositedCover mode is active!
+    // HUD erased behind 5% HUD) when CompositedCover (mode 3) or SeparateUiMask (mode 4) is active!
     id<MTLTexture> active_cover = req.precomputed_cover ? req.precomputed_cover : impl_->cover_tex[slot];
     id<MTLTexture> warp_colour  = req.colour;
-    if (req.hud_mode == HudMode::CompositedCover && req.ui_or_backbuf && !req.precomputed_cover) {
+    if ((req.hud_mode == HudMode::CompositedCover || req.hud_mode == HudMode::SeparateUiMask) &&
+        req.ui_or_backbuf && !req.precomputed_cover) {
         [enc setComputePipelineState:impl_->pso_cover];
         [enc setTexture:req.ui_or_backbuf atIndex:0];
         [enc setTexture:req.colour atIndex:1];
@@ -383,7 +384,7 @@ bool MetalWarpEngine::encode(id<MTLCommandBuffer> cmdBuf, const WarpRequest& req
     // Pass 5: Final Composite (Viewmodel Restoration + HUD Preservation) -> req.output
     [enc setComputePipelineState:impl_->pso_comp];
     [enc setTexture:impl_->refined[slot] atIndex:0];
-    [enc setTexture:req.colour atIndex:1];
+    [enc setTexture:((req.hud_mode == HudMode::SeparateUiMask && req.ui_or_backbuf) ? req.ui_or_backbuf : req.colour) atIndex:1];
     [enc setTexture:impl_->vm_mask[slot] atIndex:2];
     [enc setTexture:(req.ui_or_backbuf ? req.ui_or_backbuf : impl_->dummy_tex) atIndex:3];
     [enc setTexture:active_cover atIndex:4];

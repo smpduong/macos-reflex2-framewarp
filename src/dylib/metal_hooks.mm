@@ -800,11 +800,26 @@ static void hook_fi_encode(id self, SEL _cmd, id cmdBufObj) {
                             double r2x = 0.0, r2y = 0.0;
                             double sx = 0.0, sy = 0.0;
                             bool okx = false, oky = false;
-                            if (nx_active >= 6 && s_xx >= 100.0 && s_yy >= 1e-4 && s_xy < 0.0) {
+                            // Sanity-bound Deming slope against Cyberpunk's exact look_turn sensitivity when available
+                            // (prevents low-motion startup noise from locking onto -0.003717 instead of -0.00227!).
+                            double lt_ref_x = 0.0;
+                            if (s->cp_hooks && s->cp_hooks->look_hooked()) {
+                                LookTelemetry lt = s->cp_hooks->latest_look();
+                                if (lt.mouse_turns_view && std::fabs(lt.rad_per_count_x) > 1e-5) {
+                                    lt_ref_x = lt.rad_per_count_x;
+                                }
+                            }
+                            double min_r2_x = (s->calib_samples_x == 0) ? 0.94 : 0.85;
+                            double min_sxx  = (s->calib_samples_x == 0) ? 350.0 : 100.0;
+                            if (nx_active >= 6 && s_xx >= min_sxx && s_yy >= 1e-4 && s_xy < 0.0) {
                                 r2x = (s_xy * s_xy) / (s_xx * s_yy);
                                 // Unbiased geometric-mean (Deming) slope removes timing-jitter attenuation!
                                 sx  = -std::sqrt(s_yy / s_xx);
-                                if (r2x >= 0.85 && sx <= -0.0003 && sx >= -0.015) {
+                                bool in_bounds = (sx <= -0.0003 && sx >= -0.015);
+                                if (lt_ref_x < -1e-5) {
+                                    in_bounds = in_bounds && (sx >= lt_ref_x * 1.35 && sx <= lt_ref_x * 0.65);
+                                }
+                                if (r2x >= min_r2_x && in_bounds) {
                                     score += r2x * r2x * s_yy;
                                     okx = true;
                                 }
@@ -1040,11 +1055,45 @@ static void hook_ts_encode(id self, SEL _cmd, id cmdBufObj) {
         // Automatically take over whenever MetalFX Frame Interpolation is OFF (no FI call in last 100ms!)
         bool fi_active = (s->last_fi_us > 0 && now > s->last_fi_us && (now - s->last_fi_us) < 100000ULL);
         if (!fi_active) {
+            // On transition from MetalFX FI ON -> OFF, flush stale FG FIFO & reset auto-burst!
+            if (s->status.metalfx_interpolator_seen) {
+                s->present_fifo.clear();
+                s->has_pending_fi  = false;
+                s->has_last_popped = false;
+                s->fg_real_spacing_us.store(0, std::memory_order_relaxed);
+                s->burst_auto_count.store(0, std::memory_order_relaxed);
+                s->burst_last_auto_us.store(0, std::memory_order_relaxed);
+            }
+
+            // Keep mouse_is_turning active in 1:1 mode whenever gameplay cursor is locked (otherwise returning
+            // from the pause menu after toggling FI OFF would leave mouse_is_turning == false forever!)
+            bool cursor_locked = (!g_cursor_hook_seen.load(std::memory_order_relaxed) ||
+                                  g_cursor_hidden.load(std::memory_order_relaxed));
+            if (cursor_locked) {
+                s->mouse_is_turning        = true;
+                s->status.mouse_is_turning = true;
+            }
+
+            // Seed exact sensitivity from Cyberpunk's look_turn hook when booting directly with FI OFF!
+            if (s->calib_samples_x == 0 && s->cp_hooks && s->cp_hooks->look_hooked()) {
+                LookTelemetry lt = s->cp_hooks->latest_look();
+                if (lt.mouse_turns_view && std::fabs(lt.rad_per_count_x) > 1e-5) {
+                    s->status.calib_rad_per_count_x = lt.rad_per_count_x;
+                    s->status.calib_rad_per_count_y = (std::fabs(lt.rad_per_count_y) > 1e-5)
+                                                          ? lt.rad_per_count_y
+                                                          : lt.rad_per_count_x;
+                    s->cp_hooks->set_fallback_calibration(s->status.calib_rad_per_count_x,
+                                                          s->status.calib_rad_per_count_y);
+                    s->mouse_is_turning = true;
+                }
+            }
+
             int64_t mx = 0, my = 0;
             uint64_t seq = s->input->latest_mouse(mx, my);
-            id<MTLTexture> outTex = safe_tex(self, @selector(outputTexture));
+            id<MTLTexture> outTex   = safe_tex(self, @selector(outputTexture));
+            id<MTLTexture> depthTex = safe_tex(self, @selector(depthTexture));
             BOOL depthRev = safe_bool(self, @selector(isDepthReversed), @selector(depthReversed), YES);
-            s->latest.depth          = safe_tex(self, @selector(depthTexture));
+            s->latest.depth          = depthTex;
             s->latest.depth_reversed = depthRev;
             s->latest.hudless_color  = nil;
             s->latest.mouse_x        = mx;
@@ -1059,9 +1108,40 @@ static void hook_ts_encode(id self, SEL _cmd, id cmdBufObj) {
             } else if (outTex) {
                 float asp = float(outTex.width) / std::max(1.0f, float(outTex.height));
                 s->latest.w2v = matrix_identity_float4x4;
-                s->latest.v2c = make_perspective_lh_revz(60.0f * 3.14159265f / 180.0f, asp, 0.02f);
+                // Verified 67.0 deg VFOV matches Cyberpunk's native 16:10 projection to <1%!
+                s->latest.v2c = make_perspective_lh_revz(67.0f * 3.14159265f / 180.0f, asp, 0.02f);
                 s->latest.has_matrices = true;
             }
+
+            // CRITICAL: Attach exact Phase 4 DrawAheadState (read_mx, lead_yaw/pitch) in 1:1 mode!
+            // Previously hook_ts_encode never passed DrawAheadState -> Frame Warp didn't subtract
+            // Draw Ahead when Frame Interpolation was OFF, causing violent double-warp jitter!
+            QueuedPresent q_ts{};
+            q_ts.depth          = depthTex;
+            q_ts.depth_reversed = depthRev;
+            q_ts.near_plane     = 0.02f;
+            q_ts.v2c            = s->latest.v2c;
+            q_ts.is_interp      = false;
+            q_ts.encoded_us     = now;
+            q_ts.frame_index    = s->latest.frame_index;
+            q_ts.cam_time_us    = (now > s->measured_lag_us) ? (now - s->measured_lag_us) : 0ULL;
+            if (s->cp_hooks && s->cp_hooks->camera_hooked()) {
+                DrawAheadState da = s->cp_hooks->latest_draw_ahead();
+                if (da.valid && now >= da.handed_us && (now - da.handed_us) < 200000ULL) {
+                    q_ts.has_handed = true;
+                    q_ts.handed_mx  = da.read_mx;
+                    q_ts.handed_my  = da.read_my;
+                    q_ts.handed_us  = da.handed_us;
+                    q_ts.lead_yaw   = da.lead_yaw;
+                    q_ts.lead_pitch = da.lead_pitch;
+                    q_ts.cam_time_us = da.handed_us;
+                }
+            }
+            while (s->present_fifo.size() > 1) {
+                s->present_fifo.pop_front();
+            }
+            s->present_fifo.push_back(q_ts);
+
             s->status.metalfx_interpolator_seen = false;
             s->status.metalfx_scaler_seen       = true;
             s->status.active_path = "MetalFX TemporalScaler (1:1 Real Frames)";
@@ -1530,14 +1610,17 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     WarpMatricesGPU init_mats{};
     make_mats(init_mats, 0ULL);
 
-    // Auto-arm up to 3 fast-swipe 90 FPS bursts (3s cooldown, warp_deg >= 3.0 deg) when FRAMEWARP_SNAP_BURST=1!
+    // Auto-arm up to 3 fast-swipe bursts (works in BOTH MetalFX FI ON and 1:1 FI OFF modes!)
+    bool calib_ready = (s->calib_samples_x >= 3) ||
+                       (std::fabs(s->status.calib_rad_per_count_x) > 1e-5);
     if (s->burst_auto_arm.load(std::memory_order_relaxed) &&
-        s->calib_samples_x >= 3 &&
+        calib_ready &&
         s->burst_state.load(std::memory_order_relaxed) == 0) {
         uint32_t cnt  = s->burst_auto_count.load(std::memory_order_relaxed);
         uint64_t last = s->burst_last_auto_us.load(std::memory_order_relaxed);
         float    wdeg = s->telemetry ? s->telemetry->last_warp_deg.load(std::memory_order_relaxed) : 0.0f;
-        if (cnt < 3 && wdeg >= 3.0f && (last == 0 || (now > last && (now - last) >= 3000000ULL))) {
+        float    trig = s->status.metalfx_interpolator_seen ? 3.0f : 1.5f;
+        if (cnt < 3 && wdeg >= trig && (last == 0 || (now > last && (now - last) >= 3000000ULL))) {
             s->burst_auto_count.store(cnt + 1, std::memory_order_relaxed);
             s->burst_last_auto_us.store(now, std::memory_order_relaxed);
             trigger_frame_burst();
@@ -1653,7 +1736,7 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     int want_extra = s->cfg->extra_fps.load(std::memory_order_relaxed);
     bool in_active_3d = g_cursor_hook_seen.load(std::memory_order_relaxed) &&
                         g_cursor_hidden.load(std::memory_order_relaxed) &&
-                        s->calib_samples_x >= 2 &&
+                        calib_ready &&
                         qframe.encoded_us > 0 && now > qframe.encoded_us &&
                         (now - qframe.encoded_us) < 150000ULL;
     if (want_extra > 0 && in_active_3d) {

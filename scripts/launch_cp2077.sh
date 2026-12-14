@@ -9,27 +9,38 @@ SCANNER="$ROOT_DIR/scripts/scan_cp2077_arm64.py"
 
 MODE="run"
 CUSTOM_GAME_DIR=""
+SKIP_INTRO=1
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --check)        MODE="check"; shift ;;
-        --probe)        MODE="probe"; shift ;;
-        --scan)         MODE="scan"; shift ;;
-        --prepare-sign) MODE="prepare-sign"; shift ;;
-        --restore-sign) MODE="restore-sign"; shift ;;
-        --game-dir)     CUSTOM_GAME_DIR="$2"; shift 2 ;;
+        --check)         MODE="check"; shift ;;
+        --probe)         MODE="probe"; shift ;;
+        --scan)          MODE="scan"; shift ;;
+        --prepare-sign)  MODE="prepare-sign"; shift ;;
+        --restore-sign)  MODE="restore-sign"; shift ;;
+        --no-skip-intro) SKIP_INTRO=0; shift ;;
+        --game-dir)      CUSTOM_GAME_DIR="$2"; shift 2 ;;
         -h|--help)
-            echo "Usage: $0 [--check | --probe | --scan | --prepare-sign | --restore-sign] [--game-dir PATH]"
-            echo "  (default)       Launch Cyberpunk 2077 with libMetalFrameWarp.dylib"
-            echo "  --check         Inspect Cyberpunk 2077 binary path, UUID, and code-signing entitlements"
-            echo "  --probe         Phase 0: Launch with read-only MetalFX diagnostic probe -> probe.log"
-            echo "  --scan          Phase 4: Scan ARM64 Mach-O binary for look_turn / camera hooks"
-            echo "  --prepare-sign  Ad-hoc re-sign local Steam binary with allow-jit for Phase 4 Draw Ahead (keeps SIP ON)"
-            echo "  --restore-sign  Restore original CDPR-signed binary from .orig_backup"
+            echo "Usage: $0 [--check | --probe | --scan | --prepare-sign | --restore-sign] [--no-skip-intro] [--game-dir PATH]"
+            echo "  (default)        Launch Cyberpunk 2077 with libMetalFrameWarp.dylib (skips intro videos)"
+            echo "  --no-skip-intro  Keep Cyberpunk's startup intro videos and breach screen"
+            echo "  --check          Inspect Cyberpunk 2077 binary path, UUID, and code-signing entitlements"
+            echo "  --probe          Phase 0: Launch with read-only MetalFX diagnostic probe -> probe.log"
+            echo "  --scan           Phase 4: Scan ARM64 Mach-O binary for look_turn / camera hooks"
+            echo "  --prepare-sign   Ad-hoc re-sign local Steam binary with allow-jit for Phase 4 Draw Ahead (keeps SIP ON)"
+            echo "  --restore-sign   Restore original CDPR-signed binary from .orig_backup"
             exit 0 ;;
         *) echo "Unknown argument: $1" >&2; exit 1 ;;
     esac
 done
+
+[[ "${FRAMEWARP_NO_SKIP_INTRO:-0}" == "1" ]] && SKIP_INTRO=0
+
+GAME_ARGS=()
+if [[ "$SKIP_INTRO" -eq 1 ]]; then
+    # Skips unskippable startup intro/warning videos, "Press Space to Breach", and loading-screen Bink videos
+    GAME_ARGS+=(-skipStartScreen -noBinksOnLoadingScreens)
+fi
 
 find_cp2077_bin() {
     local candidates=()
@@ -163,17 +174,17 @@ EOF
         export SteamGameId=1091500
         export FRAMEWARP_PROBE_LOG="$ROOT_DIR/probe.log"
         export DYLD_INSERT_LIBRARIES="$PROBE_LIB"
-        exec "$CP_BIN"
+        exec "$CP_BIN" "${GAME_ARGS[@]}"
         ;;
 
     run)
         [[ -f "$WARP_LIB" ]] || (cd "$ROOT_DIR" && make dylib)
         echo "[FrameWarp] Launching Cyberpunk 2077 with macOS Reflex 2 Frame Warp..."
-        echo "            Hotkeys: F9 = Settings Menu | F10 = Toggle Warp | PgUp/PgDn = Draw Ahead"
+        echo "            Hotkeys: F9 = Settings Menu | F10 = Toggle Warp | F8 = 90 FPS Burst Snap | Opt+Up/Dn = Draw Ahead"
         export SteamAppId=1091500
         export SteamGameId=1091500
         export FRAMEWARP_OFFSETS_JSON="$ROOT_DIR/cp2077_arm64_offsets.json"
         export DYLD_INSERT_LIBRARIES="$WARP_LIB"
-        exec "$CP_BIN"
+        exec "$CP_BIN" "${GAME_ARGS[@]}"
         ;;
 esac

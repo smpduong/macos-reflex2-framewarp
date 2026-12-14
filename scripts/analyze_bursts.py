@@ -103,7 +103,8 @@ def analyze_burst(d: str, verbose: bool = False):
         if poc > 0.08:
             errs_x.append(abs(ex))
             errs_y.append(abs(ey))
-            if abs(dmx) < 0.05 and abs(dmy) < 0.05:
+            # True settled stop lock: mouse stopped AND rendered frame caught up (|PRE| < 2px)
+            if abs(dmx) < 0.05 and abs(dmy) < 0.05 and math.hypot(prx, pry) < 2.0:
                 stop_drifts.append(math.hypot(pox, poy))
 
         if verbose:

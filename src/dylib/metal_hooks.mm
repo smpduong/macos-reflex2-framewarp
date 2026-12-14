@@ -757,11 +757,11 @@ static void compute_delta_angles(HookState* s, double ref_x, double ref_y, uint6
     double dx = cur_x - ref_x;
     double dy = cur_y - ref_y;
 
-    // Clamp max single-frame warp to +/- 45 deg yaw / +/- 30 deg pitch during normal play
-    // (prevents rubber-wall stall on rapid 500 deg/s flicks!) or +/- 65 deg when Freeze Frame is active.
+    // Clamp max single-frame warp to +/- 55 deg yaw / +/- 35 deg pitch during normal play
+    // (prevents rubber-wall clip even on extreme 420 deg/s instant whip reversals!) or +/- 65 deg when Frozen.
     bool frozen = s->cfg && s->cfg->freeze_frame.load(std::memory_order_relaxed);
-    double max_yaw   = frozen ? 1.15 : 0.785;
-    double max_pitch = frozen ? 0.90 : 0.52;
+    double max_yaw   = frozen ? 1.15 : 0.96;
+    double max_pitch = frozen ? 0.90 : 0.61;
     out_dyaw   = float(std::clamp(dx * rpc_x * scale - baked_lead_yaw,   -max_yaw,   max_yaw));
     out_dpitch = float(std::clamp(dy * rpc_y * scale - baked_lead_pitch, -max_pitch, max_pitch));
 }
@@ -1821,8 +1821,8 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
             double scale = s->sens_scale.load(std::memory_order_relaxed);
             double target_y = live_off_y + cur_mx * live_rx * scale;
             double target_p = live_off_p + cur_my * live_ry * scale;
-            dyaw   = float(std::clamp(target_y - eff_drawn_y, -0.785, 0.785));
-            dpitch = float(std::clamp(target_p - eff_drawn_p, -0.52,  0.52));
+            dyaw   = float(std::clamp(target_y - eff_drawn_y, -0.96, 0.96));
+            dpitch = float(std::clamp(target_p - eff_drawn_p, -0.61, 0.61));
         } else {
             compute_delta_angles(s, eff_ref_mx, eff_ref_my, aim_us, eff_lead_y, eff_lead_p,
                                  dyaw, dpitch, &cur_mx, &cur_my);

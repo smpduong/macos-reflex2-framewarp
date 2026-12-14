@@ -447,8 +447,10 @@ static void metal_framewarp_dylib_init() {
     });
 
     // Lightweight 25ms command-file watcher (/tmp/fw_cmd) for standardized automated testing (`fw_autotest`).
-    // Supports config toggles, named burst triggers, and 250Hz zero-permission in-process synthetic sweeps!
-    static dispatch_queue_t  s_sweep_q   = dispatch_queue_create("com.framewarp.autotest", DISPATCH_QUEUE_SERIAL);
+    // Uses QOS_CLASS_USER_INTERACTIVE so macOS never coalesces 4ms synthetic ticks into 20ms bursts under AI load!
+    static dispatch_queue_attr_t s_sweep_attr = dispatch_queue_attr_make_with_qos_class(
+        DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, -15);
+    static dispatch_queue_t  s_sweep_q   = dispatch_queue_create("com.framewarp.autotest", s_sweep_attr);
     static dispatch_source_t s_cmd_timer = nil;
     s_cmd_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                                          dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0));

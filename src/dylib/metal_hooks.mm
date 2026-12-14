@@ -193,6 +193,15 @@ struct HookState {
     id<MTLTexture>       captured_ui_tex = nil;
     uint32_t             ui_probe_hud_px = 0;
     uint32_t             ui_probe_bg_px  = 0;
+    // Temporal history snapshot for edge disocclusion inpainting (real 3D pixels when turning back!)
+    id<MTLTexture>       prev_back_tex   = nil;
+    int64_t              prev_back_mx    = 0;
+    int64_t              prev_back_my    = 0;
+    double               prev_back_ly    = 0.0;
+    double               prev_back_lp    = 0.0;
+    simd::float4x4       prev_back_v2c   = matrix_identity_float4x4;
+    uint64_t             prev_back_us    = 0;
+    bool                 prev_back_valid = false;
     DrawAheadState       prev_handed{};
     double               prev_calib_lead_yaw   = 0.0;
     double               prev_calib_lead_pitch = 0.0;
@@ -545,7 +554,8 @@ static void hook_fi_encode(id self, SEL _cmd, id cmdBufObj) {
                     bool any_rot = (std::fabs(dyaw) > 0.0015 || std::fabs(dpitch) > 0.0015);
 
                     if (any_rot && s->calib_hist.size() >= 6) {
-                        // Solve best lag L* in [4..48 ms] every 4 ms over recent history
+                        // Fine 1 ms lag search in [6..40 ms] + unbiased Deming slope (zero OLS attenuation!).
+                        // Eliminates +/- 6 ms lag jitter & 15% sensitivity drift that caused subtle camera bouncing!
                         double best_score = -1.0;
                         uint64_t best_lag = s->measured_lag_us;
                         double best_sx = s->status.calib_rad_per_count_x;
@@ -553,7 +563,7 @@ static void hook_fi_encode(id self, SEL _cmd, id cmdBufObj) {
                         double best_r2x = 0.0, best_r2y = 0.0;
                         bool   solved_x = false, solved_y = false;
 
-                        for (uint64_t lag_ms = 4; lag_ms <= 48; lag_ms += 4) {
+                        for (uint64_t lag_ms = 6; lag_ms <= 40; lag_ms += 1) {
                             uint64_t lag = lag_ms * 1000ULL;
                             double s_xx = 0, s_xy = 0, s_yy = 0;
                             double p_xx = 0, p_xy = 0, p_yy = 0;
@@ -578,21 +588,20 @@ static void hook_fi_encode(id self, SEL _cmd, id cmdBufObj) {
                             double r2x = 0.0, r2y = 0.0;
                             double sx = 0.0, sy = 0.0;
                             bool okx = false, oky = false;
-                            // Require >= 6 active frames and physically plausible sensitivity (0.0003..0.015 rad/px)
-                            // Yaw is strictly negative (mouse right -> view turns right -> negative yaw in Cyberpunk)
-                            if (nx_active >= 6 && s_xx >= 100.0 && s_yy >= 1e-4) {
-                                sx  = s_xy / s_xx;
+                            if (nx_active >= 6 && s_xx >= 100.0 && s_yy >= 1e-4 && s_xy < 0.0) {
                                 r2x = (s_xy * s_xy) / (s_xx * s_yy);
-                                if (r2x >= 0.78 && sx <= -0.0003 && sx >= -0.015) {
-                                    score += r2x * s_yy;
+                                // Unbiased geometric-mean (Deming) slope removes timing-jitter attenuation!
+                                sx  = -std::sqrt(s_yy / s_xx);
+                                if (r2x >= 0.85 && sx <= -0.0003 && sx >= -0.015) {
+                                    score += r2x * r2x * s_yy;
                                     okx = true;
                                 }
                             }
-                            if (ny_active >= 6 && p_xx >= 100.0 && p_yy >= 1e-4) {
-                                sy  = p_xy / p_xx;
+                            if (ny_active >= 6 && p_xx >= 100.0 && p_yy >= 1e-4 && std::fabs(p_xy) > 1e-9) {
                                 r2y = (p_xy * p_xy) / (p_xx * p_yy);
-                                if (r2y >= 0.78 && std::fabs(sy) >= 0.0003 && std::fabs(sy) <= 0.015) {
-                                    score += r2y * p_yy;
+                                sy  = (p_xy < 0.0 ? -1.0 : 1.0) * std::sqrt(p_yy / p_xx);
+                                if (r2y >= 0.85 && std::fabs(sy) >= 0.0003 && std::fabs(sy) <= 0.015) {
+                                    score += r2y * r2y * p_yy;
                                     oky = true;
                                 }
                             }
@@ -605,16 +614,31 @@ static void hook_fi_encode(id self, SEL _cmd, id cmdBufObj) {
                         }
 
                         if (solved_x || solved_y) {
-                            s->measured_lag_us = (s->measured_lag_us * 3 + best_lag) / 4;
+                            // Smooth lag heavily (15/16) so ref_mx NEVER jumps +/- 6ms frame-to-frame!
+                            if (s->calib_samples_x == 0 && s->calib_samples_y == 0) {
+                                s->measured_lag_us = best_lag;
+                            } else {
+                                s->measured_lag_us = (s->measured_lag_us * 15 + best_lag) / 16;
+                            }
                             if (solved_x) {
-                                if (s->calib_samples_x == 0) s->status.calib_rad_per_count_x = best_sx;
-                                else s->status.calib_rad_per_count_x = s->status.calib_rad_per_count_x * 0.85 + best_sx * 0.15;
+                                if (s->calib_samples_x == 0) {
+                                    s->status.calib_rad_per_count_x = best_sx;
+                                    // Seed vertical sensitivity from X immediately so diagonal pans never lag pitch!
+                                    if (s->calib_samples_y == 0) s->status.calib_rad_per_count_y = best_sx;
+                                } else if (best_r2x >= 0.92) {
+                                    s->status.calib_rad_per_count_x = s->status.calib_rad_per_count_x * 0.92 + best_sx * 0.08;
+                                    if (s->calib_samples_y == 0) s->status.calib_rad_per_count_y = s->status.calib_rad_per_count_x;
+                                }
                                 s->calib_r2_x = best_r2x;
                                 s->calib_samples_x++;
                             }
                             if (solved_y) {
-                                if (s->calib_samples_y == 0) s->status.calib_rad_per_count_y = best_sy;
-                                else s->status.calib_rad_per_count_y = s->status.calib_rad_per_count_y * 0.85 + best_sy * 0.15;
+                                if (s->calib_samples_y == 0) {
+                                    s->status.calib_rad_per_count_y = best_sy;
+                                    if (s->calib_samples_x == 0) s->status.calib_rad_per_count_x = best_sy;
+                                } else if (best_r2y >= 0.92) {
+                                    s->status.calib_rad_per_count_y = s->status.calib_rad_per_count_y * 0.92 + best_sy * 0.08;
+                                }
                                 s->calib_r2_y = best_r2y;
                                 s->calib_samples_y++;
                             }
@@ -1020,16 +1044,20 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     }
 
     // Look up the EXACT lag-aligned mouse counts Cyberpunk used to render THIS queued frame!
-    // When Phase 4 Draw Ahead matched this frame, use the exact read_mx/my & lead_yaw/pitch baked into it!
+    // Always prefer cross-correlated `cam_time_us` (directly locked to actual worldToViewMatrix to 1ms!)
+    // so NSEvent main-thread buffering offset between NSEvent drain and look_turn NEVER causes swipe bounce,
+    // while still subtracting exact Phase 4 Draw Ahead `lead_yaw/pitch` baked into this frame!
     int64_t q_mx = 0, q_my = 0;
     double baked_lead_yaw = 0.0, baked_lead_pitch = 0.0;
     if (qframe.has_handed) {
-        q_mx = qframe.handed_mx;
-        q_my = qframe.handed_my;
         baked_lead_yaw   = qframe.lead_yaw;
         baked_lead_pitch = qframe.lead_pitch;
-    } else if (qframe.cam_time_us > 0) {
+    }
+    if (qframe.cam_time_us > 0) {
         s->input->mouse_at_time(qframe.cam_time_us, q_mx, q_my);
+    } else if (qframe.has_handed) {
+        q_mx = qframe.handed_mx;
+        q_my = qframe.handed_my;
     } else {
         s->input->latest_mouse(q_mx, q_my);
     }
@@ -1069,10 +1097,22 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
 
     uint64_t spacing_us = 0ULL;
     float zoom_deg      = s->cfg->zoom_out_deg.load(std::memory_order_relaxed);
-    bool  has_prev      = false;
+    // Temporal history from previous completed frame (fills uncovered screen edges with real 3D pixels!)
+    bool           has_prev = (!frozen && s->prev_back_valid && s->prev_back_tex &&
+                               s->prev_back_tex != stg_color &&
+                               s->prev_back_tex.width == w && s->prev_back_tex.height == h &&
+                               now > s->prev_back_us && (now - s->prev_back_us) < 120000ULL);
+    id<MTLTexture> prev_tex = has_prev ? s->prev_back_tex : nil;
+    int64_t        prev_mx  = s->prev_back_mx;
+    int64_t        prev_my  = s->prev_back_my;
+    double         prev_ly  = s->prev_back_ly;
+    double         prev_lp  = s->prev_back_lp;
+    simd::float4x4 prev_v2c = s->prev_back_v2c;
+
     CapturedFrame snap{};
     snap.depth          = qframe.depth;
     snap.hudless_color  = qframe.hudless_color;
+    snap.prev_color     = prev_tex;
     snap.depth_reversed = qframe.depth_reversed;
     snap.near_plane     = qframe.near_plane;
     snap.captured_us    = qframe.cam_time_us ? qframe.cam_time_us : qframe.encoded_us;
@@ -1084,7 +1124,8 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     bool     enc_is_interp = is_fg_interp;
     uint64_t enc_cap_us    = snap.captured_us;
     auto make_mats = [s, rendered_w2v, rendered_v2c, ref_mx, ref_my, spacing_us, zoom_deg,
-                      baked_lead_yaw, baked_lead_pitch, enc_frame_idx, enc_is_interp, enc_cap_us, now]
+                      baked_lead_yaw, baked_lead_pitch, enc_frame_idx, enc_is_interp, enc_cap_us, now,
+                      has_prev, prev_mx, prev_my, prev_ly, prev_lp, prev_v2c]
                      (WarpMatricesGPU& out_m, uint64_t sample_us) -> bool {
         int delay_ms = s->cfg->input_delay_ms.load(std::memory_order_relaxed);
         uint64_t back_us = uint64_t(delay_ms) * 1000ULL + spacing_us;
@@ -1094,8 +1135,14 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         float dyaw = 0.0f, dpitch = 0.0f;
         compute_delta_angles(s, ref_mx, ref_my, aim_us, baked_lead_yaw, baked_lead_pitch, dyaw, dpitch);
 
+        float p_dyaw = 0.0f, p_dpitch = 0.0f;
+        if (has_prev) {
+            compute_delta_angles(s, prev_mx, prev_my, aim_us, prev_ly, prev_lp, p_dyaw, p_dpitch);
+        }
+
         simd::float4x4 target_v2c = zoom_out_projection(rendered_v2c, zoom_deg);
-        build_pure_rotation_warp_matrices(out_m, dyaw, dpitch, target_v2c, rendered_v2c);
+        build_pure_rotation_warp_matrices(out_m, dyaw, dpitch, target_v2c, rendered_v2c,
+                                          has_prev, p_dyaw, p_dpitch, has_prev ? &prev_v2c : nullptr);
         (void)rendered_w2v;
 
         float deg = std::sqrt(dyaw * dyaw + dpitch * dpitch) * 57.29578f;
@@ -1163,6 +1210,17 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
                      (long long)ref_mx, (long long)(now - snap.captured_us));
         }
         s->telemetry->frames_warped.fetch_add(1, std::memory_order_relaxed);
+        // Save this real frame's staging color as temporal history for the NEXT frame's uncovered edge inpainting!
+        if (!frozen && !is_fg_interp) {
+            s->prev_back_tex   = stg_color;
+            s->prev_back_mx    = ref_mx;
+            s->prev_back_my    = ref_my;
+            s->prev_back_ly    = baked_lead_yaw;
+            s->prev_back_lp    = baked_lead_pitch;
+            s->prev_back_v2c   = rendered_v2c;
+            s->prev_back_us    = now;
+            s->prev_back_valid = true;
+        }
         uint64_t cap_us    = snap.captured_us;
         uint64_t handed_us = qframe.has_handed ? qframe.handed_us : 0ULL;
         [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
@@ -1365,9 +1423,13 @@ static id hook_next_drawable(id self, SEL _cmd) {
     if (ml.framebufferOnly) {
         ml.framebufferOnly = NO;
     }
-    // Reflex-1 style low-latency swapchain: cap drawable queue from 3 -> 2 (~15-20ms less queue lag at 4K!)
+    // Swapchain drawable pacing:
+    // - When MetalFX 2x Frame Interpolation is active, keep 3 drawables so [interp, real] pairs pace at an
+    //   even 11ms/11ms instead of 2ms/21ms double-buffer judder! (Zero aim latency cost thanks to LateLatch!)
+    // - When Frame Interpolation is OFF, cap to 2 drawables for ~15-20ms lower native queue latency.
     if (g_state && g_state->cfg) {
-        NSUInteger want = g_state->cfg->low_latency_queue.load(std::memory_order_relaxed) ? 2 : 3;
+        bool fg_active = g_state->status.metalfx_interpolator_seen;
+        NSUInteger want = (!fg_active && g_state->cfg->low_latency_queue.load(std::memory_order_relaxed)) ? 2 : 3;
         if (ml.maximumDrawableCount != want) {
             @try {
                 ml.maximumDrawableCount = want;

@@ -240,7 +240,11 @@ inline void build_pure_rotation_warp_matrices(
     float                 dyaw_rad,
     float                 dpitch_rad,
     const simd::float4x4& target_v2c,
-    const simd::float4x4& rendered_v2c)
+    const simd::float4x4& rendered_v2c,
+    bool                  has_prev      = false,
+    float                 prev_dyaw_rad = 0.0f,
+    float                 prev_dpitch_rad = 0.0f,
+    const simd::float4x4* prev_v2c      = nullptr)
 {
     simd::float4x4 R       = rotate_view_matrix(matrix_identity_float4x4, dyaw_rad, dpitch_rad, true);
     simd::float4x4 R_inv   = simd_transpose(R); // Orthogonal rotation: inverse == transpose!
@@ -249,7 +253,13 @@ inline void build_pure_rotation_warp_matrices(
 
     out.to_drawn   = simd_mul(rendered_v2c, simd_mul(R_inv, inv_pt));
     out.from_drawn = simd_mul(target_v2c,   simd_mul(R,     inv_pr));
-    out.to_prev    = matrix_identity_float4x4;
+    if (has_prev && prev_v2c) {
+        simd::float4x4 Rp     = rotate_view_matrix(matrix_identity_float4x4, prev_dyaw_rad, prev_dpitch_rad, true);
+        simd::float4x4 Rp_inv = simd_transpose(Rp);
+        out.to_prev = simd_mul(*prev_v2c, simd_mul(Rp_inv, inv_pt));
+    } else {
+        out.to_prev = matrix_identity_float4x4;
+    }
 }
 
 // Left-handed infinite reversed-Z projection matrix matching Cyberpunk 2077 macOS

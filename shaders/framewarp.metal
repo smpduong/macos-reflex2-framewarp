@@ -197,23 +197,31 @@ kernel void fw_resolve_and_inpaint(
                     hole_tex.write(float4(1.0f), gid);
                     return;
                 }
-                // Try temporal history first if available
+                // Try temporal history first (pulls REAL 3D scene pixels from previous completed frame!)
                 if (params.has_prev_frame != 0u) {
                     float4 p_clip = mats.to_prev * float4(t_ndc, far_z, 1.0f);
                     if (p_clip.w > 1e-6f) {
                         float2 p_ndc = p_clip.xy / p_clip.w;
-                        if (abs(p_ndc.x) <= 1.0f && abs(p_ndc.y) <= 1.0f) {
+                        if (abs(p_ndc.x) <= 0.996f && abs(p_ndc.y) <= 0.996f) {
                             float2 p_uv = ndc_to_uv(p_ndc);
                             out_tex.write(prev_tex.sample(lin, p_uv), gid);
-                            hole_tex.write(float4(0.5f), gid);
+                            hole_tex.write(float4(0.25f), gid);
                             return;
                         }
                     }
                 }
-                // Clean edge-clamped fill (no mirrored reflection, which creates ghosted double objects at screen edges!)
+                // Seamless multi-tap inward peripheral fill (never stretches a harsh 1px racing stripe!)
                 float2 raw_uv  = ndc_to_uv(s_ndc);
-                float2 clmp_uv = clamp(raw_uv, float2(0.5f) / fsize, 1.0f - float2(0.5f) / fsize);
-                out_tex.write(colour_tex.sample(lin, clmp_uv), gid);
+                float2 clmp_uv = clamp(raw_uv, float2(1.5f) / fsize, 1.0f - float2(1.5f) / fsize);
+                float2 inward  = normalize(float2(0.5f) - clmp_uv + float2(1e-5f));
+                float  over_uv = length(raw_uv - clmp_uv);
+                float  step_uv = clamp(over_uv * 0.35f, 2.0f / fsize.x, 18.0f / fsize.x);
+                float3 acc = colour_tex.sample(lin, clmp_uv).rgb * 0.35f;
+                acc += colour_tex.sample(lin, clamp(clmp_uv + inward * step_uv * 1.0f, float2(0.0f), float2(1.0f))).rgb * 0.25f;
+                acc += colour_tex.sample(lin, clamp(clmp_uv + inward * step_uv * 2.0f, float2(0.0f), float2(1.0f))).rgb * 0.20f;
+                acc += colour_tex.sample(lin, clamp(clmp_uv + inward * step_uv * 3.5f, float2(0.0f), float2(1.0f))).rgb * 0.12f;
+                acc += colour_tex.sample(lin, clamp(clmp_uv + inward * step_uv * 5.0f, float2(0.0f), float2(1.0f))).rgb * 0.08f;
+                out_tex.write(float4(acc, 1.0f), gid);
                 hole_tex.write(float4(1.0f), gid);
                 return;
             }

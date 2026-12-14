@@ -223,6 +223,8 @@ struct CyberpunkARM64Hooks::Impl {
     int64_t            last_look_my  = 0;
     bool               has_look_read = false;
     uint32_t           looks_since_cam = 0;
+    double             smooth_vx     = 0.0;
+    double             smooth_vy     = 0.0;
 
     // Exact macOS ARM64 ABI function pointers (disassembly-verified on UUID 2646BB61-...)
     using LookTurnFn       = RedEulerAngles (*)(void*, float*, float*, void*, void*);
@@ -340,7 +342,7 @@ static void* detour_set_frame_camera(void* frame, void* camera) {
     impl->input->latest_mouse(cur_mx, cur_my);
 
     double vx = 0.0, vy = 0.0;
-    impl->input->mouse_velocity(vx, vy, 5000);
+    impl->input->mouse_velocity(vx, vy, 16000);
 
     double lead_yaw = 0.0, lead_pitch = 0.0;
     int64_t read_mx = cur_mx, read_my = cur_my;
@@ -348,10 +350,20 @@ static void* detour_set_frame_camera(void* frame, void* camera) {
     {
         std::lock_guard<std::mutex> lk(impl->mtx);
         impl->look.cam_calls++;
+        // Smooth velocity EMA prevents frame-to-frame Draw Ahead jitter when CPU is under load
+        impl->smooth_vx = impl->smooth_vx * 0.55 + vx * 0.45;
+        impl->smooth_vy = impl->smooth_vy * 0.55 + vy * 0.45;
+        if (std::fabs(vx) < 1e-3 && std::fabs(vy) < 1e-3) {
+            impl->smooth_vx *= 0.35;
+            impl->smooth_vy *= 0.35;
+        }
+
         bool allow_ahead = (share > 0.001f && level);
-        if (impl->look_ok.load(std::memory_order_relaxed) && impl->looks_since_cam != 1) {
-            // Only predict when look_turn ran exactly once before this camera hand-over (guards menus!)
-            allow_ahead = false;
+        if (impl->look_ok.load(std::memory_order_relaxed)) {
+            // Pause Draw Ahead only if look_turn has been idle >120ms (menus/cutscenes), NOT on single-frame CPU jitter!
+            if (impl->look.last_look_us == 0 || (now > impl->look.last_look_us && (now - impl->look.last_look_us) > 120000ULL)) {
+                allow_ahead = false;
+            }
         }
         impl->looks_since_cam = 0;
 
@@ -370,11 +382,11 @@ static void* detour_set_frame_camera(void* frame, void* camera) {
 
         if (allow_ahead && ahead_us > 0.0) {
             double ahead_s = ahead_us * 1e-6;
-            // Combine already-arrived unconsumed counts (known, zero error!) + 5ms velocity projection
+            // Combine already-arrived unconsumed counts (known, zero error!) + smoothed velocity projection
             double unconsumed_x = impl->has_look_read ? double(cur_mx - read_mx) : 0.0;
             double unconsumed_y = impl->has_look_read ? double(cur_my - read_my) : 0.0;
-            double pred_x = unconsumed_x + vx * ahead_s;
-            double pred_y = unconsumed_y + vy * ahead_s;
+            double pred_x = unconsumed_x + impl->smooth_vx * ahead_s;
+            double pred_y = unconsumed_y + impl->smooth_vy * ahead_s;
 
             if (std::fabs(rpc_x) > 1e-6) {
                 lead_yaw = std::clamp(pred_x * rpc_x, -0.35, 0.35);

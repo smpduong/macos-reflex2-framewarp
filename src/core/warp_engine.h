@@ -55,6 +55,9 @@ public:
 
     // Encodes the full Frame Warp pipeline into `cmdBuf`.
     bool encode(id<MTLCommandBuffer> cmdBuf, const WarpRequest& req);
+
+    // Draws a crisp zero-window GPU telemetry strip directly onto `target` (0.01ms, zero NSWindow!).
+    void encode_osd(id<MTLCommandBuffer> cmdBuf, id<MTLTexture> target, const char* ascii_text);
 #endif
 
     bool ready() const { return ready_; }

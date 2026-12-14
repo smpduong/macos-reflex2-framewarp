@@ -244,6 +244,28 @@ int main() {
               "Near-depth viewmodel stayed unwarped at (395, 395): RGB=(%u,%u,%u)",
               out_px[vm_i + 0], out_px[vm_i + 1], out_px[vm_i + 2]);
 
+        // Test 1b: Zero-window GPU bitmap-font OSD executes cleanly on output texture
+        {
+            id<MTLCommandBuffer> ocb = [queue commandBuffer];
+            engine.encode_osd(ocb, output, "FW ON | 240 FPS | DA ON");
+            [ocb commit];
+            [ocb waitUntilCompleted];
+            std::vector<uint8_t> osd_px(W * H * 4, 0);
+            [output getBytes:osd_px.data() bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+            // Check OSD cyan border at (24, 24) and cyan text inside box
+            size_t b_i = (24 * W + 24) * 4;
+            bool border_ok = (osd_px[b_i + 2] > 100 && osd_px[b_i + 1] > 80);
+            int cyan_glyph_px = 0;
+            for (uint32_t y = 30; y < 60; ++y) {
+                for (uint32_t x = 30; x < 240; ++x) {
+                    size_t i = (y * W + x) * 4;
+                    if (osd_px[i + 1] > 200 && osd_px[i + 2] > 200 && osd_px[i + 0] < 80) ++cyan_glyph_px;
+                }
+            }
+            CHECK(ocb.status == MTLCommandBufferStatusCompleted && border_ok && cyan_glyph_px > 50,
+                  "Zero-window GPU OSD rendered cleanly (%d cyan glyph pixels)", cyan_glyph_px);
+        }
+
         // ------------------------------------------------------------------
         // Test 2: RawInputCapture ring buffer & velocity prediction
         // ------------------------------------------------------------------

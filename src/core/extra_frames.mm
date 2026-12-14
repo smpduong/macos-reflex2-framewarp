@@ -31,6 +31,7 @@ struct ExtraFramesOverlay::Impl {
 
     std::atomic<bool>          running{false};
     std::atomic<bool>          visible{false};
+    std::atomic<uint64_t>      last_sync_us{0};
     std::thread                worker;
 
     void worker_loop();
@@ -45,7 +46,7 @@ ExtraFramesOverlay::~ExtraFramesOverlay() {
 }
 
 bool ExtraFramesOverlay::init(id<MTLDevice> device, NSWindow* host_window, Config* cfg, Telemetry* telemetry) {
-    if (!device || !host_window || !cfg) return false;
+    if (!device || !cfg) return false;
     impl_->device    = device;
     impl_->host_win  = host_window;
     impl_->cfg       = cfg;
@@ -70,9 +71,23 @@ bool ExtraFramesOverlay::init(id<MTLDevice> device, NSWindow* host_window, Confi
     impl_->blit_pso = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
     if (!impl_->blit_pso) return false;
 
-    // Create click-through borderless overlay window on main thread
+    // Create click-through borderless overlay window ASYNCHRONOUSLY on main thread
+    // (NEVER dispatch_sync from render thread — that deadlocks when main thread waits on present!)
+    Impl* impl_ptr = impl_;
     auto create_window = ^{
-        NSRect contentRect = [host_window contentRectForFrameRect:host_window.frame];
+        NSWindow* host = impl_ptr->host_win;
+        if (!host) {
+            CGFloat bestArea = 0;
+            for (NSWindow* w in [NSApp windows]) {
+                if (!w.isVisible || [w isKindOfClass:[NSPanel class]]) continue;
+                CGFloat area = w.frame.size.width * w.frame.size.height;
+                if (area > bestArea) { bestArea = area; host = w; }
+            }
+            impl_ptr->host_win = host;
+        }
+        if (!host) return;
+
+        NSRect contentRect = [host contentRectForFrameRect:host.frame];
         NSWindow* win = [[NSWindow alloc] initWithContentRect:contentRect
                                                     styleMask:NSWindowStyleMaskBorderless
                                                       backing:NSBackingStoreBuffered
@@ -81,9 +96,10 @@ bool ExtraFramesOverlay::init(id<MTLDevice> device, NSWindow* host_window, Confi
         win.backgroundColor = [NSColor blackColor];
         win.ignoresMouseEvents = YES;
         win.hasShadow = NO;
-        win.level = host_window.level + 1;
-        win.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
-                                 NSWindowCollectionBehaviorFullScreenAuxiliary;
+        win.hidesOnDeactivate = YES;
+        win.level = host.level + 1;
+        win.collectionBehavior = NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                 NSWindowCollectionBehaviorTransient;
 
         NSView* view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, contentRect.size.width, contentRect.size.height)];
 
@@ -93,8 +109,8 @@ bool ExtraFramesOverlay::init(id<MTLDevice> device, NSWindow* host_window, Confi
         ml.wantsExtendedDynamicRangeContent = YES;
         ml.framebufferOnly = NO;
         ml.maximumDrawableCount = 2;
-        ml.displaySyncEnabled = NO; // Minimum latency; WindowServer caps at display refresh
-        ml.contentsScale = host_window.backingScaleFactor;
+        ml.displaySyncEnabled = NO;
+        ml.contentsScale = host.backingScaleFactor;
         ml.frame = view.bounds;
         ml.drawableSize = CGSizeMake(contentRect.size.width * ml.contentsScale,
                                      contentRect.size.height * ml.contentsScale);
@@ -102,14 +118,14 @@ bool ExtraFramesOverlay::init(id<MTLDevice> device, NSWindow* host_window, Confi
         view.wantsLayer = YES;
         win.contentView = view;
 
-        impl_->overlay = win;
-        impl_->layer   = ml;
+        impl_ptr->overlay = win;
+        impl_ptr->layer   = ml;
     };
 
     if ([NSThread isMainThread]) {
         create_window();
     } else {
-        dispatch_sync(dispatch_get_main_queue(), create_window);
+        dispatch_async(dispatch_get_main_queue(), create_window);
     }
 
     impl_->running.store(true, std::memory_order_release);
@@ -149,14 +165,19 @@ void ExtraFramesOverlay::set_aim_callback(ExtraAimCallback cb) {
 }
 
 void ExtraFramesOverlay::sync_with_host_window(bool want_visible) {
-    impl_->visible.store(want_visible, std::memory_order_relaxed);
+    bool prev_vis = impl_->visible.exchange(want_visible, std::memory_order_relaxed);
+    uint64_t now = now_us();
+    uint64_t last = impl_->last_sync_us.load(std::memory_order_relaxed);
+    if (prev_vis == want_visible && (now - last) < 250000ULL) return;
+    impl_->last_sync_us.store(now, std::memory_order_relaxed);
+
     NSWindow* host = impl_->host_win;
     NSWindow* ov   = impl_->overlay;
     CAMetalLayer* ml = impl_->layer;
     if (!host || !ov || !ml) return;
 
     auto update_ui = ^{
-        if (!want_visible) {
+        if (!want_visible || ![NSApp isActive]) {
             if (ov.isVisible) [ov orderOut:nil];
             return;
         }
@@ -213,7 +234,12 @@ void ExtraFramesOverlay::Impl::worker_loop() {
         uint64_t frame_start = now_us();
 
         @autoreleasepool {
-            id<CAMetalDrawable> drawable = [layer nextDrawable];
+            CAMetalLayer* active_layer = layer;
+            if (!active_layer) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(4));
+                continue;
+            }
+            id<CAMetalDrawable> drawable = [active_layer nextDrawable];
             if (!drawable) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 continue;

@@ -513,3 +513,100 @@ kernel void fw_composite_final(
 
     final_tex.write(float4(rgb, 1.0f), gid);
 }
+
+// ============================================================================
+// Pass 7: Zero-Window GPU Bitmap-Font OSD (draws directly onto Metal drawable,
+//         eliminating AppKit NSWindow/NSPanel interference with Cmd+Tab & Spaces!)
+// ============================================================================
+struct OsdParams {
+    uint2 origin;
+    uint  scale;
+    uint  num_chars;
+    uint  chars[64]; // Packed ASCII bytes (one char per uint for simple alignment)
+};
+
+inline uint glyph_row_5x7(uint ch, uint row) {
+    // 5-bit row bitmasks (MSB = left pixel, bit 4..0) for uppercase ASCII + digits + punctuation
+    switch (ch) {
+        case '0': { const uint g[7] = {14,17,19,21,25,17,14}; return g[row]; }
+        case '1': { const uint g[7] = { 4,12, 4, 4, 4, 4,14}; return g[row]; }
+        case '2': { const uint g[7] = {14,17, 1, 6, 8,16,31}; return g[row]; }
+        case '3': { const uint g[7] = {30, 1, 1,14, 1, 1,30}; return g[row]; }
+        case '4': { const uint g[7] = { 2, 6,10,18,31, 2, 2}; return g[row]; }
+        case '5': { const uint g[7] = {31,16,30, 1, 1,17,14}; return g[row]; }
+        case '6': { const uint g[7] = {14,16,30,17,17,17,14}; return g[row]; }
+        case '7': { const uint g[7] = {31, 1, 2, 4, 8, 8, 8}; return g[row]; }
+        case '8': { const uint g[7] = {14,17,17,14,17,17,14}; return g[row]; }
+        case '9': { const uint g[7] = {14,17,17,15, 1, 1,14}; return g[row]; }
+        case 'A': { const uint g[7] = {14,17,17,31,17,17,17}; return g[row]; }
+        case 'B': { const uint g[7] = {30,17,17,30,17,17,30}; return g[row]; }
+        case 'C': { const uint g[7] = {14,17,16,16,16,17,14}; return g[row]; }
+        case 'D': { const uint g[7] = {30,17,17,17,17,17,30}; return g[row]; }
+        case 'E': { const uint g[7] = {31,16,16,30,16,16,31}; return g[row]; }
+        case 'F': { const uint g[7] = {31,16,16,30,16,16,16}; return g[row]; }
+        case 'G': { const uint g[7] = {14,17,16,23,17,17,14}; return g[row]; }
+        case 'H': { const uint g[7] = {17,17,17,31,17,17,17}; return g[row]; }
+        case 'I': { const uint g[7] = {14, 4, 4, 4, 4, 4,14}; return g[row]; }
+        case 'J': { const uint g[7] = { 7, 2, 2, 2, 2,18,12}; return g[row]; }
+        case 'K': { const uint g[7] = {17,18,20,24,20,18,17}; return g[row]; }
+        case 'L': { const uint g[7] = {16,16,16,16,16,16,31}; return g[row]; }
+        case 'M': { const uint g[7] = {17,27,21,21,17,17,17}; return g[row]; }
+        case 'N': { const uint g[7] = {17,25,21,19,17,17,17}; return g[row]; }
+        case 'O': { const uint g[7] = {14,17,17,17,17,17,14}; return g[row]; }
+        case 'P': { const uint g[7] = {30,17,17,30,16,16,16}; return g[row]; }
+        case 'Q': { const uint g[7] = {14,17,17,17,21,18,13}; return g[row]; }
+        case 'R': { const uint g[7] = {30,17,17,30,20,18,17}; return g[row]; }
+        case 'S': { const uint g[7] = {15,16,16,14, 1, 1,30}; return g[row]; }
+        case 'T': { const uint g[7] = {31, 4, 4, 4, 4, 4, 4}; return g[row]; }
+        case 'U': { const uint g[7] = {17,17,17,17,17,17,14}; return g[row]; }
+        case 'V': { const uint g[7] = {17,17,17,17,17,10, 4}; return g[row]; }
+        case 'W': { const uint g[7] = {17,17,17,21,21,27,17}; return g[row]; }
+        case 'X': { const uint g[7] = {17,17,10, 4,10,17,17}; return g[row]; }
+        case 'Y': { const uint g[7] = {17,17,10, 4, 4, 4, 4}; return g[row]; }
+        case 'Z': { const uint g[7] = {31, 1, 2, 4, 8,16,31}; return g[row]; }
+        case '.': { const uint g[7] = { 0, 0, 0, 0, 0,12,12}; return g[row]; }
+        case ':': { const uint g[7] = { 0,12,12, 0,12,12, 0}; return g[row]; }
+        case '/': { const uint g[7] = { 1, 2, 2, 4, 8, 8,16}; return g[row]; }
+        case '-': { const uint g[7] = { 0, 0, 0,31, 0, 0, 0}; return g[row]; }
+        case '+': { const uint g[7] = { 0, 4, 4,31, 4, 4, 0}; return g[row]; }
+        case '|': { const uint g[7] = { 4, 4, 4, 4, 4, 4, 4}; return g[row]; }
+        default:  return 0u;
+    }
+}
+
+kernel void fw_draw_osd(
+    texture2d<float, access::write> target [[texture(0)]],
+    constant OsdParams&             osd    [[buffer(0)]],
+    uint2                           gid    [[thread_position_in_grid]])
+{
+    uint pad   = 6u * osd.scale;
+    uint cw    = 6u * osd.scale;
+    uint ch    = 7u * osd.scale;
+    uint box_w = osd.num_chars * cw + pad * 2u;
+    uint box_h = ch + pad * 2u;
+    if (gid.x >= box_w || gid.y >= box_h) return;
+
+    uint2 px = osd.origin + gid;
+    if (px.x >= target.get_width() || px.y >= target.get_height()) return;
+
+    // Crisp opaque dark-navy pill (write-only: works on 100% of writable Metal formats!)
+    float3 col = float3(0.015f, 0.025f, 0.045f);
+    if (gid.x == 0u || gid.y == 0u || gid.x == box_w - 1u || gid.y == box_h - 1u) {
+        col = float3(0.08f, 0.45f, 0.55f);
+    }
+
+    if (gid.x >= pad && gid.y >= pad && gid.x < box_w - pad && gid.y < box_h - pad) {
+        uint lx = gid.x - pad;
+        uint ly = gid.y - pad;
+        uint ci = lx / cw;
+        uint gx = (lx % cw) / osd.scale;
+        uint gy = ly / osd.scale;
+        if (ci < osd.num_chars && gx < 5u && gy < 7u) {
+            uint bits = glyph_row_5x7(osd.chars[ci], gy);
+            if (((bits >> (4u - gx)) & 1u) != 0u) {
+                col = float3(0.15f, 0.92f, 0.95f);
+            }
+        }
+    }
+    target.write(float4(col, 1.0f), px);
+}

@@ -347,10 +347,13 @@ void RawInputCapture::mouse_velocity(double& vx, double& vy, uint64_t window_us)
     const MouseReport& last = rb[newest % kRingSize];
     const MouseReport& prev = rb[(newest - 1) % kRingSize];
     uint64_t now = now_us();
-    // Adaptive stop threshold (matches chasmlol: handles 125Hz..8000Hz polling rates smoothly!)
+    // Smooth stop decay (handles 125Hz..8000Hz polling rates without on/off velocity jumps!)
     uint64_t gap  = (last.us > prev.us) ? (last.us - prev.us) : 0ULL;
-    uint64_t hold = (gap < 25000ULL) ? std::max<uint64_t>(window_us, gap + gap / 2) : window_us;
-    if (now > last.us && (now - last.us) > hold) return;
+    uint64_t hold = std::max<uint64_t>(std::max<uint64_t>(window_us, 12000ULL),
+                                       (gap < 30000ULL) ? (gap * 2) : 16000ULL);
+    uint64_t idle_us = (now > last.us) ? (now - last.us) : 0ULL;
+    if (idle_us > hold * 2) return;
+    double decay = (idle_us <= hold) ? 1.0 : (1.0 - double(idle_us - hold) / double(hold));
 
     uint64_t cutoff   = (last.us > window_us) ? (last.us - window_us) : 0ULL;
     uint64_t oldest   = (newest > 512) ? (newest - 512) : 1;
@@ -365,8 +368,8 @@ void RawInputCapture::mouse_velocity(double& vx, double& vy, uint64_t window_us)
     double dt_sec = static_cast<double>(last.us - base.us) * 1e-6;
     if (dt_sec < 1e-4) return;
 
-    vx = static_cast<double>(last.sum_x - base.sum_x) / dt_sec;
-    vy = static_cast<double>(last.sum_y - base.sum_y) / dt_sec;
+    vx = (static_cast<double>(last.sum_x - base.sum_x) / dt_sec) * decay;
+    vy = (static_cast<double>(last.sum_y - base.sum_y) / dt_sec) * decay;
 }
 
 void RawInputCapture::mark_game_consumed(uint64_t seq) {

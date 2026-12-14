@@ -43,6 +43,7 @@ struct QueuedPresent {
     bool             has_handed      = false;
     int64_t          handed_mx       = 0;
     int64_t          handed_my       = 0;
+    uint64_t         handed_us       = 0;
     double           lead_yaw        = 0.0;
     double           lead_pitch      = 0.0;
 };
@@ -498,8 +499,11 @@ static void hook_fi_encode(id self, SEL _cmd, id cmdBufObj) {
             s->has_known_v2c  = true;
 
             // Lag-correlated least-squares solver: finds exact mouse->FI_ENC pipeline lag L*
-            // and true constant sensitivity (S_x, S_y) with zero acceleration/deceleration drift!
-            if (s->calib_valid && s->calib_prev_fi_us > 0 && now > s->calib_prev_fi_us &&
+            // and true constant sensitivity (S_x, S_y). Only samples during active gameplay (cursor hidden)
+            // and requires >= 6 distinct moving frames so 1-point menu/head-bob noise can NEVER fake R^2=1.0!
+            bool cursor_locked = (!g_cursor_hook_seen.load(std::memory_order_relaxed) ||
+                                  g_cursor_hidden.load(std::memory_order_relaxed));
+            if (cursor_locked && s->calib_valid && s->calib_prev_fi_us > 0 && now > s->calib_prev_fi_us &&
                 (now - s->calib_prev_fi_us) < 120000ULL) {
                 double dyaw = 0.0, dpitch = 0.0;
                 extract_view_rotation_delta(s->calib_prev_w2v, w2v, dyaw, dpitch);
@@ -513,10 +517,10 @@ static void hook_fi_encode(id self, SEL _cmd, id cmdBufObj) {
 
                     int64_t dmx_now = mx - s->calib_prev_mx;
                     int64_t dmy_now = my - s->calib_prev_my;
-                    bool any_rot = (std::fabs(dyaw) > 1e-4 || std::fabs(dpitch) > 1e-4);
+                    bool any_rot = (std::fabs(dyaw) > 0.0015 || std::fabs(dpitch) > 0.0015);
 
-                    if (any_rot) {
-                        // Solve best lag L* in [0..56 ms] every 4 ms over recent history
+                    if (any_rot && s->calib_hist.size() >= 6) {
+                        // Solve best lag L* in [4..48 ms] every 4 ms over recent history
                         double best_score = -1.0;
                         uint64_t best_lag = s->measured_lag_us;
                         double best_sx = s->status.calib_rad_per_count_x;
@@ -524,10 +528,11 @@ static void hook_fi_encode(id self, SEL _cmd, id cmdBufObj) {
                         double best_r2x = 0.0, best_r2y = 0.0;
                         bool   solved_x = false, solved_y = false;
 
-                        for (uint64_t lag_ms = 0; lag_ms <= 56; lag_ms += 4) {
+                        for (uint64_t lag_ms = 4; lag_ms <= 48; lag_ms += 4) {
                             uint64_t lag = lag_ms * 1000ULL;
                             double s_xx = 0, s_xy = 0, s_yy = 0;
                             double p_xx = 0, p_xy = 0, p_yy = 0;
+                            int nx_active = 0, ny_active = 0;
                             for (const auto& cs : s->calib_hist) {
                                 if (cs.prev_fi_us <= lag) continue;
                                 int64_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
@@ -535,6 +540,8 @@ static void hook_fi_encode(id self, SEL _cmd, id cmdBufObj) {
                                 s->input->mouse_at_time(cs.fi_us      - lag, x1, y1);
                                 double dx = double(x1 - x0);
                                 double dy = double(y1 - y0);
+                                if (std::fabs(dx) >= 2.0 && std::fabs(cs.dyaw) >= 0.0015) nx_active++;
+                                if (std::fabs(dy) >= 2.0 && std::fabs(cs.dpitch) >= 0.0015) ny_active++;
                                 s_xx += dx * dx;
                                 s_xy += dx * cs.dyaw;
                                 s_yy += cs.dyaw * cs.dyaw;
@@ -546,18 +553,20 @@ static void hook_fi_encode(id self, SEL _cmd, id cmdBufObj) {
                             double r2x = 0.0, r2y = 0.0;
                             double sx = 0.0, sy = 0.0;
                             bool okx = false, oky = false;
-                            if (s_xx >= 64.0 && s_yy >= 1e-5) {
+                            // Require >= 6 active frames and physically plausible sensitivity (0.0003..0.015 rad/px)
+                            // Yaw is strictly negative (mouse right -> view turns right -> negative yaw in Cyberpunk)
+                            if (nx_active >= 6 && s_xx >= 100.0 && s_yy >= 1e-4) {
                                 sx  = s_xy / s_xx;
                                 r2x = (s_xy * s_xy) / (s_xx * s_yy);
-                                if (r2x >= 0.72 && std::fabs(sx) > 1e-5 && std::fabs(sx) < 0.02) {
+                                if (r2x >= 0.78 && sx <= -0.0003 && sx >= -0.015) {
                                     score += r2x * s_yy;
                                     okx = true;
                                 }
                             }
-                            if (p_xx >= 64.0 && p_yy >= 1e-5) {
+                            if (ny_active >= 6 && p_xx >= 100.0 && p_yy >= 1e-4) {
                                 sy  = p_xy / p_xx;
                                 r2y = (p_xy * p_xy) / (p_xx * p_yy);
-                                if (r2y >= 0.72 && std::fabs(sy) > 1e-5 && std::fabs(sy) < 0.02) {
+                                if (r2y >= 0.78 && std::fabs(sy) >= 0.0003 && std::fabs(sy) <= 0.015) {
                                     score += r2y * p_yy;
                                     oky = true;
                                 }
@@ -587,11 +596,13 @@ static void hook_fi_encode(id self, SEL _cmd, id cmdBufObj) {
                             s->mouse_is_turning = true;
                             s->last_turn_match_us = now;
                         }
-                    } else if ((std::abs(dmx_now) + std::abs(dmy_now)) >= 4 && !any_rot) {
+                    } else if ((std::abs(dmx_now) + std::abs(dmy_now)) >= 6 && !any_rot) {
                         s->mouse_is_turning = false;
                         s->status.mouse_is_turning = false;
                     }
                 }
+            } else if (!cursor_locked) {
+                s->calib_hist.clear();
             }
             s->calib_valid      = true;
             s->calib_prev_w2v   = w2v;
@@ -634,10 +645,15 @@ static void hook_fi_encode(id self, SEL _cmd, id cmdBufObj) {
             q_interp.cam_time_us    = interp_cam_t;
             q_interp.encoded_us     = now;
             q_interp.frame_index    = s->latest.frame_index;
-            if (matched_da && s->prev_handed.valid) {
+            // Only average prev_handed with cur_da when they are from the same continuous stream (<80ms apart!)
+            // Prevents stale pre-pause ref_mx from creating a 1-frame 18-deg jump on resume!
+            if (matched_da && s->prev_handed.valid &&
+                cur_da.handed_us > s->prev_handed.handed_us &&
+                (cur_da.handed_us - s->prev_handed.handed_us) < 80000ULL) {
                 q_interp.has_handed = true;
                 q_interp.handed_mx  = (s->prev_handed.read_mx + cur_da.read_mx) / 2;
                 q_interp.handed_my  = (s->prev_handed.read_my + cur_da.read_my) / 2;
+                q_interp.handed_us  = (s->prev_handed.handed_us + cur_da.handed_us) / 2;
                 q_interp.lead_yaw   = 0.5 * (s->prev_handed.lead_yaw + cur_da.lead_yaw);
                 q_interp.lead_pitch = 0.5 * (s->prev_handed.lead_pitch + cur_da.lead_pitch);
             }
@@ -650,6 +666,7 @@ static void hook_fi_encode(id self, SEL _cmd, id cmdBufObj) {
                 q_real.has_handed = true;
                 q_real.handed_mx  = cur_da.read_mx;
                 q_real.handed_my  = cur_da.read_my;
+                q_real.handed_us  = cur_da.handed_us;
                 q_real.lead_yaw   = cur_da.lead_yaw;
                 q_real.lead_pitch = cur_da.lead_pitch;
                 s->prev_handed    = cur_da;
@@ -936,35 +953,53 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     // Copy current backbuffer into THIS command buffer's dedicated staging_color slot!
     blit_copy(cmdBuf, backbuf, stg_color);
 
-    // Optional one-shot HDR pixel probe (FRAMEWARP_INSPECT_HDR=1): samples 8 center pixels of
-    // backbuf vs fi.colorTexture/outputTexture to measure exact HDR transfer/exposure relationship!
+    // Optional one-shot HDR pixel probe (FRAMEWARP_INSPECT_HDR=1): logs actual pixel formats and
+    // samples 8 center pixels of backbuf vs MetalFX hudless to measure exact HDR tonemap transfer!
     if (!s->hdr_probe_done && getenv("FRAMEWARP_INSPECT_HDR") &&
         s->present_serial >= 120 && qframe.hudless_color &&
-        qframe.hudless_color.width == w && qframe.hudless_color.height == h &&
-        backbuf.pixelFormat == MTLPixelFormatRGBA16Float &&
-        qframe.hudless_color.pixelFormat == MTLPixelFormatRGBA16Float) {
+        qframe.hudless_color.width == w && qframe.hudless_color.height == h) {
         s->hdr_probe_done = true;
-        id<MTLBuffer> b_back = [s->device newBufferWithLength:8 * 8 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_hudl = [s->device newBufferWithLength:8 * 8 options:MTLResourceStorageModeShared];
+        MTLPixelFormat bfmt = backbuf.pixelFormat;
+        MTLPixelFormat hfmt = qframe.hudless_color.pixelFormat;
+        NSUInteger bpp_b = (bfmt == MTLPixelFormatRGBA16Float) ? 8 : 4;
+        NSUInteger bpp_h = (hfmt == MTLPixelFormatRGBA16Float) ? 8 : 4;
+        id<MTLBuffer> b_back = [s->device newBufferWithLength:8 * bpp_b options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_hudl = [s->device newBufferWithLength:8 * bpp_h options:MTLResourceStorageModeShared];
         id<MTLBlitCommandEncoder> bl = [cmdBuf blitCommandEncoder];
         MTLOrigin org = MTLOriginMake(w / 2, h / 2, 0);
         MTLSize   sz  = MTLSizeMake(8, 1, 1);
         [bl copyFromTexture:backbuf sourceSlice:0 sourceLevel:0 sourceOrigin:org sourceSize:sz
-                   toBuffer:b_back destinationOffset:0 destinationBytesPerRow:64 destinationBytesPerImage:64];
+                   toBuffer:b_back destinationOffset:0 destinationBytesPerRow:8 * bpp_b destinationBytesPerImage:8 * bpp_b];
         [bl copyFromTexture:qframe.hudless_color sourceSlice:0 sourceLevel:0 sourceOrigin:org sourceSize:sz
-                   toBuffer:b_hudl destinationOffset:0 destinationBytesPerRow:64 destinationBytesPerImage:64];
+                   toBuffer:b_hudl destinationOffset:0 destinationBytesPerRow:8 * bpp_h destinationBytesPerImage:8 * bpp_h];
         [bl endEncoding];
         bool is_i = is_fg_interp;
         [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> /*cb*/) {
-            const uint16_t* pb = static_cast<const uint16_t*>([b_back contents]);
-            const uint16_t* ph = static_cast<const uint16_t*>([b_hudl contents]);
+            auto unpack_rgb = [](const void* ptr, MTLPixelFormat pf, int px, float& r, float& g, float& b) {
+                if (pf == MTLPixelFormatRGBA16Float) {
+                    const uint16_t* p = static_cast<const uint16_t*>(ptr);
+                    r = half_to_float(p[px*4+0]); g = half_to_float(p[px*4+1]); b = half_to_float(p[px*4+2]);
+                } else if (pf == MTLPixelFormatBGR10A2Unorm || pf == MTLPixelFormatRGB10A2Unorm) {
+                    uint32_t v = static_cast<const uint32_t*>(ptr)[px];
+                    float c0 = float(v & 0x3FFu) / 1023.0f;
+                    float c1 = float((v >> 10) & 0x3FFu) / 1023.0f;
+                    float c2 = float((v >> 20) & 0x3FFu) / 1023.0f;
+                    if (pf == MTLPixelFormatBGR10A2Unorm) { b = c0; g = c1; r = c2; }
+                    else { r = c0; g = c1; b = c2; }
+                } else {
+                    const uint8_t* p = static_cast<const uint8_t*>(ptr);
+                    r = p[px*4+0] / 255.0f; g = p[px*4+1] / 255.0f; b = p[px*4+2] / 255.0f;
+                }
+            };
             std::string lpath = default_diag_log_path();
             FILE* fp = fopen(lpath.c_str(), "a");
             if (fp) {
-                fprintf(fp, "=== HDR PIXEL PROBE (interp=%d, center 8px RGBA16Float) ===\n", is_i ? 1 : 0);
+                fprintf(fp, "=== HDR PIXEL PROBE (interp=%d, backFmt=%lu, hudlessFmt=%lu, %ux%u) ===\n",
+                        is_i ? 1 : 0, (unsigned long)bfmt, (unsigned long)hfmt, w, h);
                 for (int px = 0; px < 8; ++px) {
-                    float br = half_to_float(pb[px*4+0]), bg = half_to_float(pb[px*4+1]), bb = half_to_float(pb[px*4+2]);
-                    float hr = half_to_float(ph[px*4+0]), hg = half_to_float(ph[px*4+1]), hb = half_to_float(ph[px*4+2]);
+                    float br=0, bg=0, bb=0, hr=0, hg=0, hb=0;
+                    unpack_rgb([b_back contents], bfmt, px, br, bg, bb);
+                    unpack_rgb([b_hudl contents], hfmt, px, hr, hg, hb);
                     fprintf(fp, "  px[%d]: backbuf=(%.4f, %.4f, %.4f) | hudless=(%.4f, %.4f, %.4f) | ratio=(%.3f, %.3f, %.3f)\n",
                             px, br, bg, bb, hr, hg, hb,
                             hr > 1e-4f ? br / hr : 0.0f, hg > 1e-4f ? bg / hg : 0.0f, hb > 1e-4f ? bb / hb : 0.0f);
@@ -1112,6 +1147,16 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     req.debug_black      = s->cfg->debug_black_holes.load(std::memory_order_relaxed);
 
     if (s->warp_engine.encode(cmdBuf, req) && s->telemetry) {
+        // Draw crisp zero-window GPU telemetry OSD directly onto backbuf (0.01ms, ZERO NSWindows!)
+        if (s->cfg->show_osd.load(std::memory_order_relaxed)) {
+            char osd_buf[64];
+            snprintf(osd_buf, sizeof(osd_buf), "FW ON | %.0f/%.0f FPS | %.1fMS | %s",
+                     s->telemetry->base_fps.load(std::memory_order_relaxed),
+                     s->telemetry->shown_fps.load(std::memory_order_relaxed),
+                     s->telemetry->gpu_warp_ms.load(std::memory_order_relaxed),
+                     (s->cp_hooks && s->cp_hooks->camera_hooked()) ? "DA ON" : "F9 MENU");
+            s->warp_engine.encode_osd(cmdBuf, backbuf, osd_buf);
+        }
         if (s->diag_lines < 60) {
             diag_log(s, "PRESENT(%s arg=%.4f) t=%llu us | fi#=%llu p_since_fi=%u fg_interp=%d | "
                         "backbuf=%p hudless=%p hud_mode=%u vm=%.2f | warp_deg=%.3f | ref_mx=%lld cur_age=%lldus",
@@ -1123,7 +1168,8 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
                      (long long)ref_mx, (long long)(now - snap.captured_us));
         }
         s->telemetry->frames_warped.fetch_add(1, std::memory_order_relaxed);
-        uint64_t cap_us = snap.captured_us;
+        uint64_t cap_us    = snap.captured_us;
+        uint64_t handed_us = qframe.has_handed ? qframe.handed_us : 0ULL;
         [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
             double gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
             s->telemetry->gpu_warp_ms.store(float(gpu_ms), std::memory_order_relaxed);
@@ -1132,7 +1178,11 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
                 float total_ms = float(done_us - cap_us) * 1e-3f;
                 s->telemetry->game_latency_ms.store(total_ms, std::memory_order_relaxed);
                 s->telemetry->warp_latency_ms.store(float(gpu_ms) + 0.4f, std::memory_order_relaxed);
-                if (s->cp_hooks) s->cp_hooks->update_reach_us(done_us - cap_us);
+            }
+            if (s->cp_hooks && handed_us > 0 && done_us > handed_us) {
+                s->cp_hooks->update_reach_us(done_us - handed_us);
+            } else if (s->cp_hooks && cap_us > 0 && done_us > cap_us) {
+                s->cp_hooks->update_reach_us(done_us - cap_us);
             }
         }];
     }
@@ -1141,8 +1191,8 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     int want_extra = s->cfg->extra_fps.load(std::memory_order_relaxed);
     if (want_extra > 0 && !is_fg_interp) {
         if (!s->extra_inited) {
-            NSWindow* mainWin = [NSApp mainWindow];
-            if (mainWin && s->extra_overlay.init(s->device, mainWin, s->cfg, s->telemetry)) {
+            // Pass nil for host_window: ExtraFramesOverlay::init locates the game window asynchronously on main queue!
+            if (s->extra_overlay.init(s->device, nil, s->cfg, s->telemetry)) {
                 s->extra_inited = true;
                 s->extra_overlay.set_aim_callback([s](const ExtraFrameSnapshot& esnap,
                                                       simd::float4x4& out_w2v,

@@ -37,6 +37,7 @@ struct MetalWarpEngine::Impl {
     id<MTLComputePipelineState> pso_refine  = nil;
     id<MTLComputePipelineState> pso_cover   = nil;
     id<MTLComputePipelineState> pso_comp    = nil;
+    id<MTLComputePipelineState> pso_osd     = nil;
 
     // 4-slot ring buffer of internal working resources so up to 4 concurrent in-flight
     // GPU command buffers (e.g. triple-buffered 4K / 2x MetalFX FG) NEVER overwrite each other!
@@ -183,7 +184,8 @@ bool MetalWarpEngine::init(id<MTLDevice> device) {
         !make_pso("fw_resolve_and_inpaint",  impl_->pso_resolve) ||
         !make_pso("fw_edge_and_hole_refine", impl_->pso_refine) ||
         !make_pso("fw_hud_cover",            impl_->pso_cover) ||
-        !make_pso("fw_composite_final",      impl_->pso_comp)) {
+        !make_pso("fw_composite_final",      impl_->pso_comp) ||
+        !make_pso("fw_draw_osd",             impl_->pso_osd)) {
         return false;
     }
 
@@ -201,6 +203,7 @@ void MetalWarpEngine::shutdown() {
     impl_->pso_refine = nil;
     impl_->pso_cover = nil;
     impl_->pso_comp = nil;
+    impl_->pso_osd = nil;
     impl_->lib = nil;
     for (uint32_t i = 0; i < Impl::kRingSlots; ++i) {
         impl_->warp_field[i] = nil;
@@ -385,6 +388,45 @@ bool MetalWarpEngine::encode(id<MTLCommandBuffer> cmdBuf, const WarpRequest& req
     [enc endEncoding];
     status_ = "ok";
     return true;
+}
+
+void MetalWarpEngine::encode_osd(id<MTLCommandBuffer> cmdBuf, id<MTLTexture> target, const char* ascii_text) {
+    if (!ready_ || !impl_->pso_osd || !cmdBuf || !target || !ascii_text || !*ascii_text) return;
+    if ((target.usage & MTLTextureUsageShaderWrite) == 0) {
+        return;
+    }
+
+    struct alignas(16) OsdParamsGPU {
+        uint32_t origin[2];
+        uint32_t scale;
+        uint32_t num_chars;
+        uint32_t chars[64];
+    } osd{};
+
+    uint32_t scale = (target.width >= 3000) ? 3u : 2u;
+    osd.origin[0] = 24u;
+    osd.origin[1] = 24u;
+    osd.scale     = scale;
+    uint32_t n = 0;
+    for (; ascii_text[n] && n < 64; ++n) {
+        char c = ascii_text[n];
+        if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');
+        osd.chars[n] = static_cast<uint32_t>(static_cast<uint8_t>(c));
+    }
+    osd.num_chars = n;
+    if (n == 0) return;
+
+    uint32_t pad   = 6u * scale;
+    uint32_t box_w = n * 6u * scale + pad * 2u;
+    uint32_t box_h = 7u * scale + pad * 2u;
+
+    id<MTLComputeCommandEncoder> enc = [cmdBuf computeCommandEncoder];
+    enc.label = @"FrameWarp.GPU_OSD";
+    [enc setComputePipelineState:impl_->pso_osd];
+    [enc setTexture:target atIndex:0];
+    [enc setBytes:&osd length:sizeof(osd) atIndex:0];
+    dispatch_2d(enc, box_w, box_h);
+    [enc endEncoding];
 }
 
 } // namespace fw

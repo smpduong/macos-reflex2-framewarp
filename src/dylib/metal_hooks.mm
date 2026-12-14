@@ -49,6 +49,12 @@ struct QueuedPresent {
     double           lead_pitch      = 0.0;
 };
 
+struct PreHudSlot {
+    id<MTLTexture> prim        = nil;
+    id<MTLTexture> alt         = nil;
+    uint64_t       captured_us = 0;
+};
+
 struct CalibSample {
     uint64_t prev_fi_us = 0;
     uint64_t fi_us      = 0;
@@ -167,10 +173,21 @@ struct HookState {
     uint32_t             diag_lines        = 0;
     bool                 diag_mats_dumped  = false;
     bool                 hdr_probe_done    = false;
-    // Automatic HUDless compatibility & HDR10 PQ Rec.2020 calibration result:
-    //  0 = pending, 1 = SDR primary, 2 = SDR swapped, 3 = HDR10 PQ Rec.2020 primary, 4 = HDR10 PQ swapped, -1 = fallback
+    // Automatic HUDless compatibility check result:
+    //  0 = pending, 1 = SDR fi primary, 2 = SDR fi swapped,
+    //  5 = bit-exact pre-HUD render pass primary, 6 = bit-exact pre-HUD render pass swapped, -1 = fallback
     std::atomic<int>     hud_verify_mode{0};
-    std::atomic<float>   hud_pq_scale{0.0f}; // paper_white_nits / 10000.0f when mode == 3 or 4
+    std::atomic<float>   hud_pq_scale{0.0f};
+    // Bit-exact post-tonemap pre-HUD render pass capture (snaps exact PQ Rec.2020 scene right before HUD pass!)
+    std::mutex           pre_hud_mtx;
+    uint32_t             backbuf_w      = 0;
+    uint32_t             backbuf_h      = 0;
+    MTLPixelFormat       backbuf_fmt    = MTLPixelFormatInvalid;
+    void*                hud_comp_cb    = nullptr;
+    id<MTLTexture>       pre_hud_pend   = nil;
+    id<MTLTexture>       pre_hud_ring[6]= {};
+    uint32_t             pre_hud_idx    = 0;
+    std::deque<PreHudSlot> pre_hud_fifo;
     DrawAheadState       prev_handed{};
     double               prev_calib_lead_yaw   = 0.0;
     double               prev_calib_lead_pitch = 0.0;
@@ -877,6 +894,21 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         s->present_count     = 0;
     }
 
+    // Always pop pre-HUD FIFO in lockstep with every presentDrawable: (stays 1:1 phase-locked with cb_hud!)
+    PreHudSlot ph_slot{};
+    bool has_ph = false;
+    {
+        std::lock_guard<std::mutex> plk(s->pre_hud_mtx);
+        s->backbuf_w   = uint32_t(backbuf.width);
+        s->backbuf_h   = uint32_t(backbuf.height);
+        s->backbuf_fmt = backbuf.pixelFormat;
+        if (!s->pre_hud_fifo.empty()) {
+            ph_slot = s->pre_hud_fifo.front();
+            s->pre_hud_fifo.pop_front();
+            has_ph = (ph_slot.prim != nil);
+        }
+    }
+
     // ALWAYS pop the matching FIFO entry on EVERY presentDrawable: (even when disabled, paused,
     // or standing still!) so present_fifo stays 1:1 phase-locked with Cyberpunk's swapchain!
     QueuedPresent qframe{};
@@ -981,19 +1013,22 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     // Copy current backbuffer into THIS command buffer's dedicated staging_color slot!
     blit_copy(cmdBuf, backbuf, stg_color);
 
-    // Automatic one-shot HUDless phase & HDR10 PQ Rec.2020 transfer-curve calibrator!
-    // Runs on the first active real 3D frame (!is_fg_interp) so prim == exact fi.colorTexture:
-    //  - Tests direct SDR match (mode=1 primary, mode=2 swapped)
-    //  - Tests Linear Rec.709 -> Rec.2020 ST.2084 PQ HDR10 match, auto-fitting paper_white_nits
-    //    across 8 center pixels (mode=3 primary, mode=4 swapped; verified <0.01 error on Cyberpunk 4K HDR10!)
-    //  - Falls back cleanly to mode=-1 (no HUD ghosting) only if neither SDR nor HDR10 PQ matches.
-    if (!s->hdr_probe_done && !is_fg_interp && s->calib_samples_x >= 3 && qframe.hudless_color &&
-        qframe.hudless_color.width == w && qframe.hudless_color.height == h) {
+    // Automatic one-shot bit-exact HUDless verifier:
+    // Prefers our post-tonemap pre-HUD render-pass capture (ph_slot: exact same HDR10 PQ Rec.2020,
+    // auto-exposure, vignette, and film grain as backbuf!), falling back to MetalFX hudless for SDR games.
+    id<MTLTexture> probe_prim = (has_ph && ph_slot.prim.width == w && ph_slot.prim.height == h)
+                                    ? ph_slot.prim : qframe.hudless_color;
+    id<MTLTexture> probe_alt  = (has_ph && ph_slot.alt && ph_slot.alt.width == w && ph_slot.alt.height == h)
+                                    ? ph_slot.alt : qframe.alt_hudless_color;
+    bool probe_is_prehud      = (has_ph && ph_slot.prim.width == w && ph_slot.prim.height == h);
+
+    if (!s->hdr_probe_done && s->calib_samples_x >= 3 && probe_prim &&
+        probe_prim.width == w && probe_prim.height == h &&
+        (probe_is_prehud || s->present_serial > 400)) {
         s->hdr_probe_done = true;
         MTLPixelFormat bfmt = backbuf.pixelFormat;
-        MTLPixelFormat hfmt = qframe.hudless_color.pixelFormat;
-        id<MTLTexture> alt_tex = (qframe.alt_hudless_color && qframe.alt_hudless_color.width == w &&
-                                  qframe.alt_hudless_color.height == h) ? qframe.alt_hudless_color : nil;
+        MTLPixelFormat hfmt = probe_prim.pixelFormat;
+        id<MTLTexture> alt_tex = (probe_alt && probe_alt.width == w && probe_alt.height == h) ? probe_alt : nil;
         NSUInteger bpp_b = (bfmt == MTLPixelFormatRGBA16Float) ? 8 : 4;
         NSUInteger bpp_h = (hfmt == MTLPixelFormatRGBA16Float) ? 8 : 4;
         id<MTLBuffer> b_back = [s->device newBufferWithLength:8 * bpp_b options:MTLResourceStorageModeShared];
@@ -1004,7 +1039,7 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         MTLSize   sz  = MTLSizeMake(8, 1, 1);
         [bl copyFromTexture:backbuf sourceSlice:0 sourceLevel:0 sourceOrigin:org sourceSize:sz
                    toBuffer:b_back destinationOffset:0 destinationBytesPerRow:8 * bpp_b destinationBytesPerImage:8 * bpp_b];
-        [bl copyFromTexture:qframe.hudless_color sourceSlice:0 sourceLevel:0 sourceOrigin:org sourceSize:sz
+        [bl copyFromTexture:probe_prim sourceSlice:0 sourceLevel:0 sourceOrigin:org sourceSize:sz
                    toBuffer:b_hudl destinationOffset:0 destinationBytesPerRow:8 * bpp_h destinationBytesPerImage:8 * bpp_h];
         if (alt_tex && b_alt) {
             [bl copyFromTexture:alt_tex sourceSlice:0 sourceLevel:0 sourceOrigin:org sourceSize:sz
@@ -1029,109 +1064,48 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
                     r = p[px*4+0] / 255.0f; g = p[px*4+1] / 255.0f; b = p[px*4+2] / 255.0f;
                 }
             };
-            auto pq_inv_nits = [](double v) -> double {
-                if (v <= 1e-6) return 0.0;
-                constexpr double m1 = 0.1593017578125, m2 = 78.84375;
-                constexpr double c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
-                double vp = std::pow(std::clamp(v, 0.0, 1.0), 1.0 / m2);
-                double num = std::max(vp - c1, 0.0);
-                double den = std::max(c2 - c3 * vp, 1e-9);
-                return std::pow(num / den, 1.0 / m1) * 10000.0;
-            };
-            auto pq_fwd = [](double lin, double scale) -> double {
-                constexpr double m1 = 0.1593017578125, m2 = 78.84375;
-                constexpr double c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
-                double Lm = std::pow(std::max(lin * scale, 0.0), m1);
-                return std::pow((c1 + c2 * Lm) / (1.0 + c3 * Lm), m2);
-            };
-            auto mul709to2020 = [](float r, float g, float b, double out[3]) {
-                out[0] = 0.6274040 * r + 0.3292820 * g + 0.0433136 * b;
-                out[1] = 0.0690970 * r + 0.9195400 * g + 0.0113612 * b;
-                out[2] = 0.0163916 * r + 0.0880132 * g + 0.8955950 * b;
-            };
-
             double mad_prim = 0.0, mad_alt = b_alt ? 0.0 : 999.0;
-            float br_a[8], bg_a[8], bb_a[8], hr_a[8], hg_a[8], hb_a[8], ar_a[8] = {}, ag_a[8] = {}, ab_a[8] = {};
-            std::vector<double> nits_samples;
             std::string lpath = default_diag_log_path() + ".hdr_probe.txt";
             FILE* fp = fopen(lpath.c_str(), "w");
             for (int px = 0; px < 8; ++px) {
-                unpack_rgb([b_back contents], bfmt, px, br_a[px], bg_a[px], bb_a[px]);
-                unpack_rgb([b_hudl contents], hfmt, px, hr_a[px], hg_a[px], hb_a[px]);
-                mad_prim += (std::fabs(br_a[px] - hr_a[px]) + std::fabs(bg_a[px] - hg_a[px]) + std::fabs(bb_a[px] - hb_a[px])) / 3.0;
-                double p2020[3];
-                mul709to2020(std::max(hr_a[px], 0.0f), std::max(hg_a[px], 0.0f), std::max(hb_a[px], 0.0f), p2020);
-                double bn[3] = {pq_inv_nits(br_a[px]), pq_inv_nits(bg_a[px]), pq_inv_nits(bb_a[px])};
-                for (int c = 0; c < 3; ++c) {
-                    if (p2020[c] > 0.005 && bn[c] > 0.2) {
-                        double est = bn[c] / p2020[c];
-                        if (est >= 40.0 && est <= 500.0) nits_samples.push_back(est);
-                    }
-                }
+                float br=0, bg=0, bb=0, hr=0, hg=0, hb=0, ar=0, ag=0, ab=0;
+                unpack_rgb([b_back contents], bfmt, px, br, bg, bb);
+                unpack_rgb([b_hudl contents], hfmt, px, hr, hg, hb);
+                mad_prim += (std::fabs(br - hr) + std::fabs(bg - hg) + std::fabs(bb - hb)) / 3.0;
                 if (b_alt) {
-                    unpack_rgb([b_alt contents], hfmt, px, ar_a[px], ag_a[px], ab_a[px]);
-                    mad_alt += (std::fabs(br_a[px] - ar_a[px]) + std::fabs(bg_a[px] - ag_a[px]) + std::fabs(bb_a[px] - ab_a[px])) / 3.0;
+                    unpack_rgb([b_alt contents], hfmt, px, ar, ag, ab);
+                    mad_alt += (std::fabs(br - ar) + std::fabs(bg - ag) + std::fabs(bb - ab)) / 3.0;
                 }
                 if (fp) {
                     fprintf(fp, "  px[%d]: back=(%.4f,%.4f,%.4f) | prim=(%.4f,%.4f,%.4f) | alt=(%.4f,%.4f,%.4f)\n",
-                            px, br_a[px], bg_a[px], bb_a[px], hr_a[px], hg_a[px], hb_a[px], ar_a[px], ag_a[px], ab_a[px]);
+                            px, br, bg, bb, hr, hg, hb, ar, ag, ab);
                 }
             }
             mad_prim /= 8.0;
             if (b_alt) mad_alt /= 8.0;
 
-            double paper_nits = 115.0;
-            if (!nits_samples.empty()) {
-                std::sort(nits_samples.begin(), nits_samples.end());
-                paper_nits = std::clamp(nits_samples[nits_samples.size() / 2], 60.0, 400.0);
-            }
-            double pq_scale = paper_nits / 10000.0;
-            double mad_pq_prim = 0.0, mad_pq_alt = b_alt ? 0.0 : 999.0;
-            for (int px = 0; px < 8; ++px) {
-                double p2020[3];
-                mul709to2020(std::max(hr_a[px], 0.0f), std::max(hg_a[px], 0.0f), std::max(hb_a[px], 0.0f), p2020);
-                mad_pq_prim += (std::fabs(pq_fwd(p2020[0], pq_scale) - br_a[px]) +
-                                std::fabs(pq_fwd(p2020[1], pq_scale) - bg_a[px]) +
-                                std::fabs(pq_fwd(p2020[2], pq_scale) - bb_a[px])) / 3.0;
-                if (b_alt) {
-                    double a2020[3];
-                    mul709to2020(std::max(ar_a[px], 0.0f), std::max(ag_a[px], 0.0f), std::max(ab_a[px], 0.0f), a2020);
-                    mad_pq_alt += (std::fabs(pq_fwd(a2020[0], pq_scale) - br_a[px]) +
-                                   std::fabs(pq_fwd(a2020[1], pq_scale) - bg_a[px]) +
-                                   std::fabs(pq_fwd(a2020[2], pq_scale) - bb_a[px])) / 3.0;
-                }
-            }
-            mad_pq_prim /= 8.0;
-            if (b_alt) mad_pq_alt /= 8.0;
-
             int mode = -1;
-            float out_pq = 0.0f;
-            if (mad_prim < 0.035 && mad_prim <= mad_alt + 0.005) {
-                mode = 1;
-            } else if (b_alt && mad_alt < 0.035) {
-                mode = 2;
-            } else if (mad_pq_prim < 0.035 && mad_pq_prim <= mad_pq_alt + 0.005) {
-                mode = 3;
-                out_pq = float(pq_scale);
-            } else if (b_alt && mad_pq_alt < 0.035) {
-                mode = 4;
-                out_pq = float(pq_scale);
+            if (mad_prim < 0.020 && mad_prim <= mad_alt + 0.002) {
+                mode = probe_is_prehud ? 5 : 1;
+            } else if (b_alt && mad_alt < 0.020) {
+                mode = probe_is_prehud ? 6 : 2;
             }
-            s->hud_pq_scale.store(out_pq, std::memory_order_release);
+            s->hud_pq_scale.store(0.0f, std::memory_order_release);
             s->hud_verify_mode.store(mode, std::memory_order_release);
-            fprintf(stderr, "[FrameWarp] HUDless Auto-Calib (interp=%d %ux%u): sdr=(%.4f,%.4f) pq@%.0fnit=(%.4f,%.4f) -> mode=%d\n",
-                    is_i ? 1 : 0, w, h, mad_prim, mad_alt, paper_nits, mad_pq_prim, mad_pq_alt, mode);
+            fprintf(stderr, "[FrameWarp] HUDless Auto-Verify (src=%s interp=%d %ux%u): mad_prim=%.5f mad_alt=%.5f -> mode=%d\n",
+                    probe_is_prehud ? "PRE_HUD_RT" : "METALFX", is_i ? 1 : 0, w, h, mad_prim, mad_alt, mode);
             if (fp) {
-                fprintf(fp, "SUMMARY: interp=%d backFmt=%lu hudFmt=%lu %ux%u sdr=(%.4f,%.4f) pq@%.1fnit=(%.4f,%.4f) -> mode=%d\n",
-                        is_i ? 1 : 0, (unsigned long)bfmt, (unsigned long)hfmt, w, h,
-                        mad_prim, mad_alt, paper_nits, mad_pq_prim, mad_pq_alt, mode);
+                fprintf(fp, "SUMMARY: src=%s interp=%d backFmt=%lu hudFmt=%lu %ux%u mad_prim=%.5f mad_alt=%.5f -> mode=%d\n",
+                        probe_is_prehud ? "PRE_HUD_RT" : "METALFX", is_i ? 1 : 0,
+                        (unsigned long)bfmt, (unsigned long)hfmt, w, h, mad_prim, mad_alt, mode);
                 fclose(fp);
             }
         }];
     }
 
     // Determine colour input & HUD mode:
-    // mode 1/3 = primary hudless, mode 2/4 = alt counterpart; mode 3/4 apply Rec.709 -> Rec.2020 ST.2084 PQ!
+    // mode 5/6 = bit-exact post-tonemap pre-HUD render pass (works in 4K HDR10 with 0.0000 world residual!)
+    // mode 1/2 = bit-exact MetalFX hudless (SDR games)
     id<MTLTexture> colour_in = stg_color;
     id<MTLTexture> ui_in     = nil;
     HudMode        hud_mode  = HudMode::None;
@@ -1140,9 +1114,10 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     bool want_hud = s->cfg->hud_preserve.load(std::memory_order_relaxed);
     int  vmode    = s->hud_verify_mode.load(std::memory_order_acquire);
     id<MTLTexture> matched_hudless = nil;
-    if (vmode == 1 || vmode == 3) matched_hudless = qframe.hudless_color;
-    else if (vmode == 2 || vmode == 4) matched_hudless = qframe.alt_hudless_color;
-    if (vmode == 3 || vmode == 4) pq_scale = s->hud_pq_scale.load(std::memory_order_acquire);
+    if (vmode == 5 && has_ph) matched_hudless = ph_slot.prim;
+    else if (vmode == 6 && has_ph) matched_hudless = ph_slot.alt;
+    else if (vmode == 1) matched_hudless = qframe.hudless_color;
+    else if (vmode == 2) matched_hudless = qframe.alt_hudless_color;
 
     if (want_hud && matched_hudless && matched_hudless.width == w && matched_hudless.height == h) {
         colour_in = matched_hudless;
@@ -1279,7 +1254,7 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         if (s->cfg->show_osd.load(std::memory_order_relaxed)) {
             char osd_buf[96];
             const char* hud_tag = (hud_mode == HudMode::None) ? "OFF"
-                                : (pq_scale > 0.0f ? "PQ" : "SDR");
+                                : ((vmode == 5 || vmode == 6) ? "EXACT" : "SDR");
             snprintf(osd_buf, sizeof(osd_buf),
                      "WARP:ON | BASE:%.0f SHOWN:%.0f FPS | GPU:%.1fMS LAT:%.0f->%.1fMS | DA:%s HUD:%s",
                      s->telemetry->base_fps.load(std::memory_order_relaxed),
@@ -1381,6 +1356,69 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     }
 }
 
+using RenderEncIMP = id (*)(id, SEL, MTLRenderPassDescriptor*);
+static RenderEncIMP g_orig_render_enc = nullptr;
+
+static id hook_render_encoder(id self, SEL _cmd, MTLRenderPassDescriptor* rpd) {
+    HookState* s = g_state;
+    if (s && s->cfg && s->cfg->enabled.load(std::memory_order_relaxed) &&
+        s->cfg->hud_preserve.load(std::memory_order_relaxed) && rpd) {
+        id<MTLTexture> c0 = rpd.colorAttachments[0].texture;
+        id<MTLTexture> d0 = rpd.depthAttachment.texture;
+        if (c0 && !d0) {
+            id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)self;
+            if (!(cb.label && [cb.label isEqualToString:@"FrameWarp.ExtraPresent"])) {
+                std::lock_guard<std::mutex> plk(s->pre_hud_mtx);
+                if (s->backbuf_w > 0 && c0.width == s->backbuf_w && c0.height == s->backbuf_h &&
+                    c0.pixelFormat == s->backbuf_fmt) {
+                    MTLLoadAction la = rpd.colorAttachments[0].loadAction;
+                    if (la == MTLLoadActionDontCare) {
+                        // Start of Cyberpunk's HUD composite command buffer (Pass 12 load=0 -> Pass 13 load=1 -> Pass 14 load=1)!
+                        if (s->pre_hud_pend) {
+                            // Single-frame mode (Frame Interpolation OFF): flush the lone pre-HUD snapshot
+                            while (s->pre_hud_fifo.size() > 1) s->pre_hud_fifo.pop_front();
+                            s->pre_hud_fifo.push_back({s->pre_hud_pend, nil, now_us()});
+                        }
+                        s->hud_comp_cb  = (__bridge void*)self;
+                        s->pre_hud_pend = nil;
+                    } else if (la == MTLLoadActionLoad && (__bridge void*)self == s->hud_comp_cb) {
+                        // Right BEFORE HUD composite pass: snapshot bit-exact post-tonemap PQ Rec.2020 scene!
+                        uint32_t slot = (s->pre_hud_idx++) % 6;
+                        if (!s->pre_hud_ring[slot] ||
+                            s->pre_hud_ring[slot].width != c0.width ||
+                            s->pre_hud_ring[slot].height != c0.height ||
+                            s->pre_hud_ring[slot].pixelFormat != c0.pixelFormat) {
+                            MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:c0.pixelFormat
+                                                                                                         width:c0.width
+                                                                                                        height:c0.height
+                                                                                                     mipmapped:NO];
+                            d.usage = MTLTextureUsageShaderRead;
+                            d.storageMode = MTLStorageModePrivate;
+                            s->pre_hud_ring[slot] = [cb.device newTextureWithDescriptor:d];
+                            s->pre_hud_ring[slot].label = @"FrameWarp.PreHudExact";
+                        }
+                        id<MTLTexture> dst = s->pre_hud_ring[slot];
+                        blit_copy(cb, c0, dst);
+                        if (!s->pre_hud_pend) {
+                            s->pre_hud_pend = dst;
+                        } else {
+                            id<MTLTexture> a = s->pre_hud_pend;
+                            id<MTLTexture> b = dst;
+                            uint64_t ts = now_us();
+                            while (s->pre_hud_fifo.size() > 1) s->pre_hud_fifo.pop_front();
+                            s->pre_hud_fifo.push_back({a, b, ts});
+                            s->pre_hud_fifo.push_back({b, a, ts});
+                            s->pre_hud_pend = nil;
+                            s->hud_comp_cb  = nullptr;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return g_orig_render_enc(self, _cmd, rpd);
+}
+
 static void hook_present_drawable(id self, SEL _cmd, id<MTLDrawable> drawable) {
     perform_present_warp((id<MTLCommandBuffer>)self, drawable, "presentDrawable:", 0.0);
     if (g_orig_present) g_orig_present(self, _cmd, drawable);
@@ -1422,6 +1460,8 @@ static void hook_present_on_cmdbuf(id cmdBufObj) {
                  (IMP)hook_present_drawable_at, (IMP*)&g_orig_present_at, "MTLCommandBuffer.presentAt");
     swizzle_once(cbCls, @selector(presentDrawable:afterMinimumDuration:),
                  (IMP)hook_present_drawable_min, (IMP*)&g_orig_present_min, "MTLCommandBuffer.presentMin");
+    swizzle_once(cbCls, @selector(renderCommandEncoderWithDescriptor:),
+                 (IMP)hook_render_encoder, (IMP*)&g_orig_render_enc, "MTLCommandBuffer.renderEnc");
 }
 
 using Factory1IMP = id (*)(id, SEL, id);

@@ -23,14 +23,15 @@ CORE_SRCS := \
 
 CORE_OBJS := $(patsubst src/core/%.mm,$(BUILD)/obj/core/%.o,$(CORE_SRCS))
 
-LAB_BIN   := $(BUILD)/MetalWarpLab
-TEST_BIN  := $(BUILD)/test_warp_math
-PROBE_LIB := $(BUILD)/libMetalFrameWarpProbe.dylib
-DYLIB_LIB := $(BUILD)/libMetalFrameWarp.dylib
+LAB_BIN      := $(BUILD)/MetalWarpLab
+TEST_BIN     := $(BUILD)/test_warp_math
+AUTOTEST_BIN := $(BUILD)/fw_autotest
+PROBE_LIB    := $(BUILD)/libMetalFrameWarpProbe.dylib
+DYLIB_LIB    := $(BUILD)/libMetalFrameWarp.dylib
 
-.PHONY: all lab test probe dylib clean run-test
+.PHONY: all lab test autotest probe dylib clean run-test
 
-all: lab test probe dylib
+all: lab test autotest probe dylib
 
 $(BUILD) $(BUILD)/obj/core $(BUILD)/obj/lab $(BUILD)/obj/dylib $(BUILD)/obj/probe $(BUILD)/obj/tests:
 	@mkdir -p $@
@@ -58,6 +59,14 @@ $(TEST_BIN): $(CORE_OBJS) tests/test_warp_math.mm $(EMBED_HDR) | $(BUILD)
 		-o $@
 
 test: $(TEST_BIN)
+
+$(AUTOTEST_BIN): src/tools/fw_autotest.mm | $(BUILD)
+	$(CXX) $(ARCHFLAGS) $(STDFLAGS) $(OBJCFLAGS) \
+		src/tools/fw_autotest.mm \
+		-framework Foundation -framework Cocoa -framework CoreGraphics -framework ApplicationServices \
+		-o $@
+
+autotest: $(AUTOTEST_BIN)
 
 run-test: $(TEST_BIN)
 	./$(TEST_BIN)

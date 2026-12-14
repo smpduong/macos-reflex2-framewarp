@@ -19,6 +19,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <sys/stat.h>
+#include <unistd.h>
 
 using namespace fw;
 
@@ -438,4 +441,50 @@ static void metal_framewarp_dylib_init() {
         g_hud_ctrl = [[FrameWarpHudController alloc] init];
         [g_hud_ctrl setupUI];
     });
+
+    // Lightweight 25ms command-file watcher (/tmp/fw_cmd) for standardized automated testing (`fw_autotest`).
+    // Costs ~0.5us when absent; lets scripts trigger named bursts & A/B config switches without restarting the game!
+    static dispatch_source_t s_cmd_timer = nil;
+    s_cmd_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                         dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0));
+    dispatch_source_set_timer(s_cmd_timer, dispatch_time(DISPATCH_TIME_NOW, 200LL * NSEC_PER_MSEC),
+                              25ULL * NSEC_PER_MSEC, 5ULL * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(s_cmd_timer, ^{
+        struct stat st{};
+        if (stat("/tmp/fw_cmd", &st) != 0) return;
+        FILE* f = fopen("/tmp/fw_cmd", "r");
+        if (!f) return;
+        char buf[512] = {};
+        size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+        unlink("/tmp/fw_cmd");
+        if (n == 0) return;
+
+        char* saveptr = nullptr;
+        for (char* line = strtok_r(buf, "\r\n", &saveptr); line; line = strtok_r(nullptr, "\r\n", &saveptr)) {
+            char verb[64] = {}, arg[256] = {};
+            int got = sscanf(line, "%63s %255s", verb, arg);
+            if (got < 1) continue;
+            if (strcmp(verb, "snap") == 0) {
+                trigger_frame_burst(got >= 2 ? arg : nullptr);
+            } else if (strcmp(verb, "warp") == 0 && got >= 2 && g_cfg) {
+                g_cfg->enabled.store(atoi(arg) != 0, std::memory_order_relaxed);
+                fprintf(stderr, "[FrameWarp] Cmd: warp -> %d\n", atoi(arg) != 0);
+            } else if (strcmp(verb, "ahead") == 0 && got >= 2 && g_cfg) {
+                float v = std::clamp(float(atof(arg)), 0.0f, 2.0f);
+                g_cfg->draw_ahead.store(v, std::memory_order_relaxed);
+                fprintf(stderr, "[FrameWarp] Cmd: draw_ahead -> %.2f\n", v);
+            } else if (strcmp(verb, "delay") == 0 && got >= 2 && g_cfg) {
+                int v = std::clamp(atoi(arg), 0, 50);
+                g_cfg->input_delay_ms.store(v, std::memory_order_relaxed);
+                fprintf(stderr, "[FrameWarp] Cmd: input_delay_ms -> %d\n", v);
+            } else if (strcmp(verb, "hud") == 0 && got >= 2 && g_cfg) {
+                g_cfg->hud_preserve.store(atoi(arg) != 0, std::memory_order_relaxed);
+                fprintf(stderr, "[FrameWarp] Cmd: hud_preserve -> %d\n", atoi(arg) != 0);
+            } else if (strcmp(verb, "auto_burst") == 0 && got >= 2) {
+                set_auto_burst_enabled(atoi(arg) != 0);
+            }
+        }
+    });
+    dispatch_resume(s_cmd_timer);
 }

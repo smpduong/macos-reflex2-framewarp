@@ -37,8 +37,11 @@ double get_manual_sensitivity_scale();
 bool is_cursor_hidden();
 
 // Triggers an asynchronous 16-frame 90 FPS GPU side-by-side (PRE-WARP | POST-WARP) burst capture
-// into test_results/snaps/<timestamp>/ (zero stutter: GPU downsamples into shared UMA ring,
-// background thread encodes PNGs + burst_metrics.csv).
-void trigger_frame_burst();
+// into test_results/snaps/<label or timestamp>/ (zero stutter: GPU downsamples into shared UMA ring,
+// background thread encodes PNGs + burst_metrics.csv and writes /tmp/fw_last_burst.txt on completion).
+void trigger_frame_burst(const char* label = nullptr);
+
+// Enable or pause automatic fast-swipe burst captures (used by fw_autotest to avoid collisions).
+void set_auto_burst_enabled(bool enabled);
 
 } // namespace fw

@@ -100,6 +100,7 @@ struct BurstFrameMeta {
     double   cum_yaw_deg    = 0.0;
     int      fi_dup         = 0;
     float    fi_diff        = -1.0f;
+    double   pitch_deg      = 0.0;
 };
 
 struct PreHudSlot {
@@ -301,6 +302,7 @@ struct HookState {
     std::atomic<uint64_t> burst_saved_us{0};
     id<MTLTexture>       burst_tex[kBurstCount] = {};
     std::shared_ptr<BurstFrameMeta> burst_meta[kBurstCount];
+    std::string          burst_label;
 };
 
 static std::string default_diag_log_path() {
@@ -497,6 +499,12 @@ static void save_burst_async(HookState* s) {
     // Copy textures + metadata handles so GPU ring isn't mutated during async disk write
     std::vector<id<MTLTexture>> texs(HookState::kBurstCount);
     std::vector<std::shared_ptr<BurstFrameMeta>> metas(HookState::kBurstCount);
+    std::string custom_label;
+    {
+        std::lock_guard<std::mutex> lk(s->mtx);
+        custom_label = s->burst_label;
+        s->burst_label.clear();
+    }
     for (uint32_t i = 0; i < HookState::kBurstCount; ++i) {
         texs[i]  = s->burst_tex[i];
         metas[i] = s->burst_meta[i];
@@ -504,14 +512,26 @@ static void save_burst_async(HookState* s) {
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
         @autoreleasepool {
-            time_t tt = time(nullptr);
-            struct tm tm_now{};
-            localtime_r(&tt, &tm_now);
-            char stamp[32];
-            strftime(stamp, sizeof(stamp), "burst_%Y%m%d_%H%M%S", &tm_now);
+            std::string dir_name;
+            if (!custom_label.empty()) {
+                for (char c : custom_label) {
+                    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '_' || c == '-') {
+                        dir_name.push_back(c);
+                    }
+                }
+            }
+            if (dir_name.empty()) {
+                time_t tt = time(nullptr);
+                struct tm tm_now{};
+                localtime_r(&tt, &tm_now);
+                char stamp[32];
+                strftime(stamp, sizeof(stamp), "burst_%Y%m%d_%H%M%S", &tm_now);
+                dir_name = stamp;
+            }
 
             NSString* baseDir = [NSString stringWithUTF8String:default_snaps_dir().c_str()];
-            NSString* outDir  = [baseDir stringByAppendingPathComponent:[NSString stringWithUTF8String:stamp]];
+            NSString* outDir  = [baseDir stringByAppendingPathComponent:[NSString stringWithUTF8String:dir_name.c_str()]];
             [[NSFileManager defaultManager] createDirectoryAtPath:outDir
                                       withIntermediateDirectories:YES
                                                        attributes:nil
@@ -534,7 +554,7 @@ static void save_burst_async(HookState* s) {
             if (csv) {
                 fprintf(csv, "idx,present_us,dt_ms,fi_num,interp,da,gpu_age_ms,warp_deg,dyaw_deg,dpitch_deg,"
                              "ref_mx,ref_my,cur_mx,cur_my,lead_yaw_deg,lead_pitch_deg,calib_x,calib_y,hud_mode,"
-                             "raw_mx,raw_my,cum_said_x,cum_yaw_deg,fi_dup,fi_diff\n");
+                             "raw_mx,raw_my,cum_said_x,cum_yaw_deg,fi_dup,fi_diff,pitch_deg\n");
             }
 
             uint64_t prev_t = 0;
@@ -570,14 +590,14 @@ static void save_burst_async(HookState* s) {
                     const BurstFrameMeta& m = *metas[i];
                     double dt_ms = (prev_t > 0 && m.present_us > prev_t) ? (double(m.present_us - prev_t) * 1e-3) : 0.0;
                     prev_t = m.present_us;
-                    fprintf(csv, "%u,%llu,%.3f,%llu,%d,%d,%.3f,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%.4f,%.4f,%.6f,%.6f,%u,%lld,%lld,%.3f,%.4f,%d,%.5f\n",
+                    fprintf(csv, "%u,%llu,%.3f,%llu,%d,%d,%.3f,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%.4f,%.4f,%.6f,%.6f,%u,%lld,%lld,%.3f,%.4f,%d,%.5f,%.3f\n",
                             i, (unsigned long long)m.present_us, dt_ms, (unsigned long long)m.fi_num,
                             m.is_interp ? 1 : 0, m.has_da ? 1 : 0,
                             double(m.gpu_age_us) * 1e-3, m.warp_deg, m.dyaw_deg, m.dpitch_deg,
                             m.ref_mx, m.ref_my, m.cur_mx, m.cur_my,
                             m.lead_yaw_deg, m.lead_pitch_deg, m.calib_x, m.calib_y, m.hud_mode,
                             (long long)m.raw_mx, (long long)m.raw_my, m.cum_said_x, m.cum_yaw_deg,
-                            m.fi_dup, m.fi_diff);
+                            m.fi_dup, m.fi_diff, m.pitch_deg);
                 }
             }
             if (csv) fclose(csv);
@@ -586,6 +606,12 @@ static void save_burst_async(HookState* s) {
             write_rgba8_png(sheet.data(), sheet_w, sheet_h, sheetPath);
             fprintf(stderr, "[FrameWarp] Saved 16-frame 90 FPS burst (PRE|POST + contact_sheet.png + burst_metrics.csv) -> %s\n",
                     [outDir UTF8String]);
+            // Atomic completion marker for fw_autotest synchronization
+            if (FILE* f = fopen("/tmp/fw_last_burst.tmp", "w")) {
+                fprintf(f, "%s\n", [outDir UTF8String]);
+                fclose(f);
+                rename("/tmp/fw_last_burst.tmp", "/tmp/fw_last_burst.txt");
+            }
             s->burst_saved_us.store(now_us(), std::memory_order_relaxed);
             s->burst_state.store(0, std::memory_order_release);
         }
@@ -1825,6 +1851,9 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
             bmeta->cur_my         = cur_my;
             bmeta->fi_dup         = dup_det;
             bmeta->fi_diff        = dup_diff;
+            bmeta->pitch_deg      = enc_has_axes
+                                        ? (std::asin(std::clamp(eff_axes.fwd.z, -1.0, 1.0)) * 57.29578)
+                                        : 0.0;
             int64_t rmx = 0, rmy = 0;
             s->input->latest_raw_mouse(rmx, rmy);
             bmeta->raw_mx = rmx;
@@ -2248,12 +2277,25 @@ bool is_cursor_hidden() {
            g_cursor_hidden.load(std::memory_order_relaxed);
 }
 
-void trigger_frame_burst() {
+void trigger_frame_burst(const char* label) {
     if (!g_state) return;
     int expected = 0;
     if (g_state->burst_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+        {
+            std::lock_guard<std::mutex> lk(g_state->mtx);
+            g_state->burst_label = (label && *label) ? std::string(label) : std::string();
+        }
         g_state->burst_captured.store(0, std::memory_order_release);
-        fprintf(stderr, "[FrameWarp] Armed 16-frame 90 FPS GPU burst capture...\n");
+        fprintf(stderr, "[FrameWarp] Armed 16-frame 90 FPS GPU burst capture%s%s...\n",
+                (label && *label) ? " [" : "", (label && *label) ? label : "");
+    }
+}
+
+void set_auto_burst_enabled(bool enabled) {
+    if (!g_state) return;
+    g_state->burst_auto_arm.store(enabled, std::memory_order_relaxed);
+    if (enabled) {
+        g_state->burst_auto_count.store(0, std::memory_order_relaxed);
     }
 }
 

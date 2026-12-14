@@ -106,6 +106,7 @@ struct HookState {
 
     // GPU warp resources (lazily initialized on the game's MTLDevice)
     id<MTLDevice>        device       = nil;
+    __weak CAMetalLayer* game_layer   = nil;
     MetalWarpEngine      warp_engine;
     LateLatchGate        late_latch;
     ExtraFramesOverlay   extra_overlay;
@@ -166,6 +167,8 @@ struct HookState {
     bool                 diag_mats_dumped  = false;
     bool                 hdr_probe_done    = false;
     DrawAheadState       prev_handed{};
+    double               prev_calib_lead_yaw   = 0.0;
+    double               prev_calib_lead_pitch = 0.0;
 };
 
 static std::string default_diag_log_path() {
@@ -498,6 +501,15 @@ static void hook_fi_encode(id self, SEL _cmd, id cmdBufObj) {
             s->last_known_v2c = v2c;
             s->has_known_v2c  = true;
 
+            // Match this exact frame against Phase 4's 16-entry Draw Ahead camera ring buffer FIRST
+            // so we can strip any Draw Ahead lead angle out of w2v before calibrating sensitivity!
+            DrawAheadState cur_da{};
+            bool matched_da = (s->cp_hooks && s->cp_hooks->camera_hooked())
+                                  ? s->cp_hooks->match_handed_by_w2v(w2v, cur_da)
+                                  : false;
+            double cur_lead_yaw   = matched_da ? cur_da.lead_yaw   : 0.0;
+            double cur_lead_pitch = matched_da ? cur_da.lead_pitch : 0.0;
+
             // Lag-correlated least-squares solver: finds exact mouse->FI_ENC pipeline lag L*
             // and true constant sensitivity (S_x, S_y). Only samples during active gameplay (cursor hidden)
             // and requires >= 6 distinct moving frames so 1-point menu/head-bob noise can NEVER fake R^2=1.0!
@@ -507,6 +519,9 @@ static void hook_fi_encode(id self, SEL _cmd, id cmdBufObj) {
                 (now - s->calib_prev_fi_us) < 120000ULL) {
                 double dyaw = 0.0, dpitch = 0.0;
                 extract_view_rotation_delta(s->calib_prev_w2v, w2v, dyaw, dpitch);
+                // Strip Draw Ahead rotation delta so auto-calibration measures pure game sensitivity!
+                dyaw   -= (cur_lead_yaw   - s->prev_calib_lead_yaw);
+                dpitch -= (cur_lead_pitch - s->prev_calib_lead_pitch);
 
                 // Ignore cutscene teleports / massive camera cuts
                 if (std::fabs(dyaw) < 0.35 && std::fabs(dpitch) < 0.35) {
@@ -604,10 +619,12 @@ static void hook_fi_encode(id self, SEL _cmd, id cmdBufObj) {
             } else if (!cursor_locked) {
                 s->calib_hist.clear();
             }
-            s->calib_valid      = true;
-            s->calib_prev_w2v   = w2v;
-            s->calib_prev_mx    = mx;
-            s->calib_prev_my    = my;
+            s->calib_valid           = true;
+            s->calib_prev_w2v        = w2v;
+            s->calib_prev_mx         = mx;
+            s->calib_prev_my         = my;
+            s->prev_calib_lead_yaw   = cur_lead_yaw;
+            s->prev_calib_lead_pitch = cur_lead_pitch;
             uint64_t prev_fi_t  = s->calib_prev_fi_us ? s->calib_prev_fi_us : (now > 16000 ? now - 16000 : 0);
             s->calib_prev_fi_us = now;
 
@@ -619,12 +636,6 @@ static void hook_fi_encode(id self, SEL _cmd, id cmdBufObj) {
                 s->cp_hooks->set_fallback_calibration(s->status.calib_rad_per_count_x,
                                                       s->status.calib_rad_per_count_y);
             }
-
-            // Match this exact frame against Phase 4's 16-entry Draw Ahead camera ring buffer!
-            DrawAheadState cur_da{};
-            bool matched_da = (s->cp_hooks && s->cp_hooks->camera_hooked())
-                                  ? s->cp_hooks->match_handed_by_w2v(w2v, cur_da)
-                                  : false;
 
             // Push [N-interp, N-real] into the exact FIFO present queue!
             uint64_t lag = s->measured_lag_us;
@@ -826,6 +837,8 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
                                  const char* present_sel, double present_arg) {
     HookState* s = g_state;
     if (!s || !s->cfg || !cmdBuf || !drawableObj) return;
+    // NEVER intercept our own ExtraFramesOverlay presents (prevents double-warp & FIFO corruption flashing!)
+    if (cmdBuf.label && [cmdBuf.label isEqualToString:@"FrameWarp.ExtraPresent"]) return;
     if (![drawableObj conformsToProtocol:@protocol(CAMetalDrawable)]) return;
 
     id<CAMetalDrawable> drawable = (id<CAMetalDrawable>)drawableObj;
@@ -920,10 +933,13 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
 
     // Pause menu / Inventory / Main Menu guard (instant frame-0 detection!):
     // 1. If Cyberpunk uses +[NSCursor hide/unhide] to lock/unlock gameplay cursor, pause immediately when unhidden!
-    // 2. If >80ms elapsed since last 3D MetalFX frame, we're in a 2D menu / loading screen.
+    // 2. If >250ms elapsed since last 3D MetalFX frame, we're in a 2D menu / loading screen.
     if (g_cursor_hook_seen.load(std::memory_order_relaxed) &&
         !g_cursor_hidden.load(std::memory_order_relaxed) &&
         !s->cfg->freeze_frame.load(std::memory_order_relaxed)) {
+        if (s->extra_inited && s->extra_overlay.active()) {
+            s->extra_overlay.sync_with_host_window(false);
+        }
         std::lock_guard<std::mutex> lk(s->mtx);
         s->mouse_is_turning = false;
         s->status.mouse_is_turning = false;
@@ -932,7 +948,10 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
 
     if (!has_qframe || !qframe.depth || !allow_warp) return;
     if (!s->cfg->freeze_frame.load(std::memory_order_relaxed) &&
-        qframe.encoded_us > 0 && now > qframe.encoded_us && (now - qframe.encoded_us) > 80000ULL) {
+        qframe.encoded_us > 0 && now > qframe.encoded_us && (now - qframe.encoded_us) > 250000ULL) {
+        if (s->extra_inited && s->extra_overlay.active()) {
+            s->extra_overlay.sync_with_host_window(false);
+        }
         std::lock_guard<std::mutex> lk(s->mtx);
         s->mouse_is_turning = false;
         s->status.mouse_is_turning = false;
@@ -991,8 +1010,10 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
                     r = p[px*4+0] / 255.0f; g = p[px*4+1] / 255.0f; b = p[px*4+2] / 255.0f;
                 }
             };
-            std::string lpath = default_diag_log_path();
-            FILE* fp = fopen(lpath.c_str(), "a");
+            std::string lpath = default_diag_log_path() + ".hdr_probe.txt";
+            FILE* fp = fopen(lpath.c_str(), "w");
+            fprintf(stderr, "=== HDR PIXEL PROBE (interp=%d, backFmt=%lu, hudlessFmt=%lu, %ux%u) ===\n",
+                    is_i ? 1 : 0, (unsigned long)bfmt, (unsigned long)hfmt, w, h);
             if (fp) {
                 fprintf(fp, "=== HDR PIXEL PROBE (interp=%d, backFmt=%lu, hudlessFmt=%lu, %ux%u) ===\n",
                         is_i ? 1 : 0, (unsigned long)bfmt, (unsigned long)hfmt, w, h);
@@ -1189,47 +1210,51 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
 
     // Extra Frames Overlay (Phase 3): publish fresh frame snapshot if enabled
     int want_extra = s->cfg->extra_fps.load(std::memory_order_relaxed);
-    if (want_extra > 0 && !is_fg_interp) {
-        if (!s->extra_inited) {
-            // Pass nil for host_window: ExtraFramesOverlay::init locates the game window asynchronously on main queue!
-            if (s->extra_overlay.init(s->device, nil, s->cfg, s->telemetry)) {
-                s->extra_inited = true;
-                s->extra_overlay.set_aim_callback([s](const ExtraFrameSnapshot& esnap,
-                                                      simd::float4x4& out_w2v,
-                                                      simd::float4x4& out_v2c,
-                                                      bool& out_pure_rot) {
-                    int64_t rmx = 0, rmy = 0;
-                    {
-                        std::lock_guard<std::mutex> lk(s->mtx);
-                        rmx = s->latest.mouse_x;
-                        rmy = s->latest.mouse_y;
-                    }
-                    int delay = s->cfg->input_delay_ms.load(std::memory_order_relaxed);
-                    uint64_t aim_us = (delay > 0) ? (now_us() - uint64_t(delay) * 1000ULL) : 0ULL;
-                    float dyaw = 0.0f, dpitch = 0.0f;
-                    compute_delta_angles(s, rmx, rmy, aim_us, 0.0, 0.0, dyaw, dpitch);
-                    out_w2v = rotate_view_matrix(esnap.rendered_w2v, dyaw, dpitch, true);
-                    out_v2c = esnap.rendered_v2c;
-                    out_pure_rot = true;
-                });
+    if (want_extra > 0) {
+        if (!is_fg_interp) {
+            if (!s->extra_inited) {
+                // Mirror Cyberpunk's exact CAMetalLayer format/colorspace/EDRMetadata so HDR never looks washed out!
+                if (s->extra_overlay.init(s->device, nil, s->cfg, s->telemetry, s->game_layer)) {
+                    s->extra_inited = true;
+                    s->extra_overlay.set_aim_callback([s](const ExtraFrameSnapshot& esnap,
+                                                          simd::float4x4& out_w2v,
+                                                          simd::float4x4& out_v2c,
+                                                          bool& out_pure_rot) {
+                        int delay = s->cfg->input_delay_ms.load(std::memory_order_relaxed);
+                        uint64_t aim_us = (delay > 0) ? (now_us() - uint64_t(delay) * 1000ULL) : 0ULL;
+                        float dyaw = 0.0f, dpitch = 0.0f;
+                        compute_delta_angles(s, esnap.ref_mx, esnap.ref_my, aim_us,
+                                             esnap.lead_yaw, esnap.lead_pitch, dyaw, dpitch);
+                        out_w2v = rotate_view_matrix(esnap.rendered_w2v, dyaw, dpitch, true);
+                        out_v2c = esnap.rendered_v2c;
+                        out_pure_rot = true;
+                    });
+                }
             }
-        }
-        if (s->extra_inited) {
-            blit_copy(cmdBuf, snap.depth, stg_depth);
-            if (ui_in) blit_copy(cmdBuf, ui_in, stg_ui);
+            if (s->extra_inited) {
+                blit_copy(cmdBuf, snap.depth, stg_depth);
+                if (ui_in) blit_copy(cmdBuf, ui_in, stg_ui);
 
-            ExtraFrameSnapshot esnap{};
-            esnap.colour         = stg_color;
-            esnap.depth          = stg_depth ? stg_depth : snap.depth;
-            esnap.ui_or_backbuf  = stg_ui ? stg_ui : ui_in;
-            esnap.hud_mode       = hud_mode;
-            esnap.depth_inverted = snap.depth_reversed;
-            esnap.near_plane     = snap.near_plane;
-            esnap.rendered_w2v   = rendered_w2v;
-            esnap.rendered_v2c   = rendered_v2c;
-            esnap.captured_us    = now;
-            s->extra_overlay.publish_frame(esnap);
-            s->extra_overlay.sync_with_host_window(true);
+                ExtraFrameSnapshot esnap{};
+                esnap.colour         = colour_in;
+                esnap.depth          = stg_depth ? stg_depth : snap.depth;
+                esnap.ui_or_backbuf  = stg_ui ? stg_ui : ui_in;
+                esnap.hud_mode       = hud_mode;
+                esnap.depth_inverted = snap.depth_reversed;
+                esnap.near_plane     = snap.near_plane;
+                esnap.rendered_w2v   = matrix_identity_float4x4; // Pure rotation: avoids world-origin float precision loss!
+                esnap.rendered_v2c   = rendered_v2c;
+                esnap.captured_us    = now;
+                esnap.ref_mx         = ref_mx;
+                esnap.ref_my         = ref_my;
+                esnap.lead_yaw       = baked_lead_yaw;
+                esnap.lead_pitch     = baked_lead_pitch;
+                // Publish ONLY after GPU finishes blitting staging textures (zero cross-queue race!)
+                [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> /*cb*/) {
+                    s->extra_overlay.publish_frame(esnap);
+                }];
+                s->extra_overlay.sync_with_host_window(true);
+            }
         }
     } else if (s->extra_inited && s->extra_overlay.active()) {
         s->extra_overlay.sync_with_host_window(false);
@@ -1319,6 +1344,13 @@ using NextDrawableIMP = id (*)(id, SEL);
 static NextDrawableIMP g_orig_next_drawable = nullptr;
 static id hook_next_drawable(id self, SEL _cmd) {
     CAMetalLayer* ml = (CAMetalLayer*)self;
+    // Ignore our own ExtraFramesOverlay layer
+    if (ml.name && [ml.name isEqualToString:@"FrameWarp.ExtraLayer"]) {
+        return g_orig_next_drawable(self, _cmd);
+    }
+    if (g_state && !g_state->game_layer) {
+        g_state->game_layer = ml;
+    }
     // Allow Metal compute kernels to read & write the drawable backbuffer directly!
     if (ml.framebufferOnly) {
         ml.framebufferOnly = NO;
@@ -1409,6 +1441,11 @@ void set_manual_sensitivity_scale(double scale) {
 
 double get_manual_sensitivity_scale() {
     return g_state ? g_state->sens_scale.load(std::memory_order_relaxed) : 1.0;
+}
+
+bool is_cursor_hidden() {
+    return g_cursor_hook_seen.load(std::memory_order_relaxed) &&
+           g_cursor_hidden.load(std::memory_order_relaxed);
 }
 
 } // namespace fw

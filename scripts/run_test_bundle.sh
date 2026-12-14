@@ -44,9 +44,9 @@ fi
 
 case "$1" in
     1|baseline)
-        echo "[Bundle 1: baseline] HDR-safe defaults + CGEvent(Accel) + 2 Drawables + Delay 0ms"
+        echo "[Bundle 1: baseline] HUD Pinning ON + CGEvent(Accel) + 2 Drawables + Delay 0ms"
         export FRAMEWARP_DIAG_LOG="$OUT_DIR/01_baseline.log"
-        export FRAMEWARP_HUD_PRESERVE=0
+        export FRAMEWARP_HUD_PRESERVE=1
         export FRAMEWARP_LOW_LATENCY=1
         export FRAMEWARP_MATCH_ACCEL=1
         export FRAMEWARP_INPUT_DELAY=0
@@ -58,7 +58,7 @@ case "$1" in
     2|low-border)
         echo "[Bundle 2: low-border] Baseline + Input Delay = 15ms (half border width, zero re-signing)"
         export FRAMEWARP_DIAG_LOG="$OUT_DIR/02_low_border.log"
-        export FRAMEWARP_HUD_PRESERVE=0
+        export FRAMEWARP_HUD_PRESERVE=1
         export FRAMEWARP_LOW_LATENCY=1
         export FRAMEWARP_MATCH_ACCEL=1
         export FRAMEWARP_INPUT_DELAY=15
@@ -68,10 +68,10 @@ case "$1" in
         ;;
 
     3|hdr-probe)
-        echo "[Bundle 3: hdr-probe] One-shot HDR RGBA16Float pixel comparison (backbuf vs MetalFX hudless)"
+        echo "[Bundle 3: hdr-probe] HUD Pinning ON + one-shot HDR pixel probe -> 03_hdr_probe.log.hdr_probe.txt"
         export FRAMEWARP_DIAG_LOG="$OUT_DIR/03_hdr_probe.log"
         export FRAMEWARP_INSPECT_HDR=1
-        export FRAMEWARP_HUD_PRESERVE=0
+        export FRAMEWARP_HUD_PRESERVE=1
         export FRAMEWARP_LOW_LATENCY=1
         export FRAMEWARP_MATCH_ACCEL=1
         export FRAMEWARP_INPUT_DELAY=0
@@ -80,9 +80,9 @@ case "$1" in
         ;;
 
     4|extra-240)
-        echo "[Bundle 4: extra-240] Extra Frames 240 FPS click-through EDR overlay (FG Warp OFF)"
+        echo "[Bundle 4: extra-240] Extra Frames 240 FPS click-through HDR-matched overlay (FG Warp OFF)"
         export FRAMEWARP_DIAG_LOG="$OUT_DIR/04_extra_240.log"
-        export FRAMEWARP_HUD_PRESERVE=0
+        export FRAMEWARP_HUD_PRESERVE=1
         export FRAMEWARP_LOW_LATENCY=1
         export FRAMEWARP_MATCH_ACCEL=1
         export FRAMEWARP_FG_WARP=0
@@ -92,14 +92,14 @@ case "$1" in
         ;;
 
     5|phase4-ahead)
-        echo "[Bundle 5: phase4-ahead] Full Phase 4 ARM64 Draw Ahead (0.70) + look_turn + Gun Held Still"
+        echo "[Bundle 5: phase4-ahead] Full Phase 4 ARM64 Draw Ahead (0.55) + HUD Pinning ON + Gun Held Still"
         echo "  (Note: If not yet signed with allow-jit, run './scripts/launch_cp2077.sh --prepare-sign' first.)"
         export FRAMEWARP_DIAG_LOG="$OUT_DIR/05_phase4_ahead.log"
-        export FRAMEWARP_HUD_PRESERVE=0
+        export FRAMEWARP_HUD_PRESERVE=1
         export FRAMEWARP_LOW_LATENCY=1
         export FRAMEWARP_MATCH_ACCEL=1
         export FRAMEWARP_INPUT_DELAY=0
-        export FRAMEWARP_AHEAD=0.70
+        export FRAMEWARP_AHEAD=0.55
         export FRAMEWARP_EDGE_BLUR=0.35
         unset FRAMEWARP_DISABLE_PHASE4 || true
         exec "$ROOT_DIR/scripts/launch_cp2077.sh"

@@ -33,10 +33,14 @@ struct ExtraFrameSnapshot {
     bool             has_prev       = false;
     uint64_t         epoch          = 0;
     uint64_t         captured_us    = 0;
+    int64_t          ref_mx         = 0;
+    int64_t          ref_my         = 0;
+    double           lead_yaw       = 0.0;
+    double           lead_pitch     = 0.0;
 };
 
 // Callback invoked by the Extra Frames thread right before each extra warp to get the
-// latest target camera matrices for the snapshot.
+// latest target camera matrices (or pure-rotation deltas) for the snapshot.
 using ExtraAimCallback = std::function<void(
     const ExtraFrameSnapshot& snap,
     simd::float4x4&           out_target_w2v,
@@ -50,7 +54,8 @@ public:
     ~ExtraFramesOverlay();
 
 #ifdef __OBJC__
-    bool init(id<MTLDevice> device, NSWindow* host_window, Config* cfg, Telemetry* telemetry);
+    bool init(id<MTLDevice> device, NSWindow* host_window, Config* cfg, Telemetry* telemetry,
+              CAMetalLayer* game_layer = nil);
     void shutdown();
 
     // Publishes a new completed frame snapshot from the game's render/present path.

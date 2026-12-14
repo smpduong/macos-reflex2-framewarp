@@ -136,7 +136,7 @@ static CyberpunkARM64Hooks* g_cp_hooks  = nullptr;
 
     _chkEnabled     = addCheck(@"Enable Frame Warp (F10 / Ctrl+Opt+W)", g_cfg->enabled.load(), @selector(onControlsChanged:));
     _chkFG          = addCheck(@"Warp MetalFX Frame Interpolation (2x FG)", g_cfg->fg_warp_enabled.load(), @selector(onControlsChanged:));
-    _chkHudPreserve = addCheck(@"Pin HUD (SDR Only — HDR tonemap differs)", g_cfg->hud_preserve.load(), @selector(onControlsChanged:));
+    _chkHudPreserve = addCheck(@"Pin HUD (HUDless Isolation — Fixes Drag/Ghost)", g_cfg->hud_preserve.load(), @selector(onControlsChanged:));
     _chkLowLatQueue = addCheck(@"Low-Latency Swapchain (2 Drawables)", g_cfg->low_latency_queue.load(), @selector(onControlsChanged:));
     _chkMatchAccel  = addCheck(@"Match macOS Mouse Accel (CGEventTap)", g_cfg->match_macos_accel.load(), @selector(onControlsChanged:));
     _chkLateLatch   = addCheck(@"Apple Silicon UMA Late-Latching Gate", g_cfg->late_latch_enabled.load(), @selector(onControlsChanged:));
@@ -161,32 +161,30 @@ static CyberpunkARM64Hooks* g_cp_hooks  = nullptr;
 
 - (void)destroyMenuWindowAndRestoreMouse:(BOOL)restoreMouse {
     if (_menuWindow) {
-        if (_menuWindow.parentWindow) {
-            [_menuWindow.parentWindow removeChildWindow:_menuWindow];
-        }
         [_menuWindow orderOut:nil];
         [_menuWindow close];
         _menuWindow = nil;
     }
     if (_menuUnlockedCursor) {
         _menuUnlockedCursor = NO;
-        // Restore Cyberpunk's 360-degree raw mouse lock cleanly when closing menu back into gameplay!
+        // Restore BOTH 360-degree mouse lock AND hidden cursor state so Frame Warp resumes immediately!
         if (restoreMouse && [NSApp isActive]) {
             CGAssociateMouseAndMouseCursorPosition(false);
+            CGDisplayHideCursor(kCGDirectMainDisplay);
+            [NSCursor hide];
         }
     }
 }
 
 - (void)windowWillClose:(NSNotification*)note {
     if (note.object == _menuWindow) {
-        if (_menuWindow.parentWindow) {
-            [_menuWindow.parentWindow removeChildWindow:_menuWindow];
-        }
         _menuWindow = nil;
         if (_menuUnlockedCursor) {
             _menuUnlockedCursor = NO;
             if ([NSApp isActive]) {
                 CGAssociateMouseAndMouseCursorPosition(false);
+                CGDisplayHideCursor(kCGDirectMainDisplay);
+                [NSCursor hide];
             }
         }
     }
@@ -195,21 +193,22 @@ static CyberpunkARM64Hooks* g_cp_hooks  = nullptr;
 - (void)setMenuVisible:(BOOL)show {
     if (show) {
         [self buildMenuWindow];
-        NSWindow* gw = [self findGameWindow];
-        if (gw && _menuWindow.parentWindow != gw) {
-            [gw addChildWindow:_menuWindow ordered:NSWindowAbove];
-        }
+        // Never call addChildWindow: on Cyberpunk's fullscreen window (keeps macOS Spaces/Cmd+Tab clean!)
         [_menuWindow orderFront:nil];
-        // Temporarily release mouse lock & show cursor while the menu is open
-        CGAssociateMouseAndMouseCursorPosition(true);
-        CGDisplayShowCursor(kCGDirectMainDisplay);
-        [NSCursor unhide];
-        _menuUnlockedCursor = YES;
+        // Only unlock/show cursor if Cyberpunk was actually in locked-mouse gameplay (not already paused!)
+        if (is_cursor_hidden()) {
+            CGAssociateMouseAndMouseCursorPosition(true);
+            CGDisplayShowCursor(kCGDirectMainDisplay);
+            [NSCursor unhide];
+            _menuUnlockedCursor = YES;
+        } else {
+            _menuUnlockedCursor = NO;
+        }
         [self refreshTelemetry:nil];
-        fprintf(stderr, "[FrameWarp] Hotkey: Menu opened (cursor unlocked)\n");
+        fprintf(stderr, "[FrameWarp] Hotkey: Menu opened (unlocked_gameplay_cursor=%d)\n", _menuUnlockedCursor ? 1 : 0);
     } else {
         [self destroyMenuWindowAndRestoreMouse:YES];
-        fprintf(stderr, "[FrameWarp] Hotkey: Menu closed (360 mouse lock restored)\n");
+        fprintf(stderr, "[FrameWarp] Hotkey: Menu closed\n");
     }
 }
 

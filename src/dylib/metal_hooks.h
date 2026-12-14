@@ -33,4 +33,7 @@ HookRuntimeStatus get_hook_runtime_status();
 void set_manual_sensitivity_scale(double scale);
 double get_manual_sensitivity_scale();
 
+// Returns true if the game currently has the cursor hidden (active 3D gameplay vs pause/menu).
+bool is_cursor_hidden();
+
 } // namespace fw

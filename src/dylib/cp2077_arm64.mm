@@ -342,7 +342,7 @@ static void* detour_set_frame_camera(void* frame, void* camera) {
     impl->input->latest_mouse(cur_mx, cur_my);
 
     double vx = 0.0, vy = 0.0;
-    impl->input->mouse_velocity(vx, vy, 16000);
+    impl->input->mouse_velocity(vx, vy, 10000);
 
     double lead_yaw = 0.0, lead_pitch = 0.0;
     int64_t read_mx = cur_mx, read_my = cur_my;
@@ -350,13 +350,17 @@ static void* detour_set_frame_camera(void* frame, void* camera) {
     {
         std::lock_guard<std::mutex> lk(impl->mtx);
         impl->look.cam_calls++;
-        // Smooth velocity EMA prevents frame-to-frame Draw Ahead jitter when CPU is under load
-        impl->smooth_vx = impl->smooth_vx * 0.55 + vx * 0.45;
-        impl->smooth_vy = impl->smooth_vy * 0.55 + vy * 0.45;
-        if (std::fabs(vx) < 1e-3 && std::fabs(vy) < 1e-3) {
-            impl->smooth_vx *= 0.35;
-            impl->smooth_vy *= 0.35;
-        }
+        // Zero-overshoot velocity filter:
+        // - Immediately snap to 0 on mouse stop or direction reversal (eliminates hard-swipe bounce-back!)
+        // - Never lag behind deceleration (if user slows down, take the slower speed immediately!)
+        // - Light smoothing only during steady/accelerating pans to suppress poll-interval jitter.
+        auto filter_vel = [](double prev, double cur) -> double {
+            if (std::fabs(cur) < 1e-3 || (prev * cur) < 0.0) return 0.0;
+            if (std::fabs(cur) < std::fabs(prev)) return cur;
+            return prev * 0.25 + cur * 0.75;
+        };
+        impl->smooth_vx = filter_vel(impl->smooth_vx, vx);
+        impl->smooth_vy = filter_vel(impl->smooth_vy, vy);
 
         bool allow_ahead = (share > 0.001f && level);
         if (impl->look_ok.load(std::memory_order_relaxed)) {
@@ -382,17 +386,18 @@ static void* detour_set_frame_camera(void* frame, void* camera) {
 
         if (allow_ahead && ahead_us > 0.0) {
             double ahead_s = ahead_us * 1e-6;
-            // Combine already-arrived unconsumed counts (known, zero error!) + smoothed velocity projection
+            // Combine already-arrived unconsumed counts (known, zero error!) + zero-overshoot velocity projection
             double unconsumed_x = impl->has_look_read ? double(cur_mx - read_mx) : 0.0;
             double unconsumed_y = impl->has_look_read ? double(cur_my - read_my) : 0.0;
             double pred_x = unconsumed_x + impl->smooth_vx * ahead_s;
             double pred_y = unconsumed_y + impl->smooth_vy * ahead_s;
 
+            // Cap Draw Ahead to +/- 8 deg yaw / +/- 6 deg pitch so fast flicks never overshoot on stop!
             if (std::fabs(rpc_x) > 1e-6) {
-                lead_yaw = std::clamp(pred_x * rpc_x, -0.35, 0.35);
+                lead_yaw = std::clamp(pred_x * rpc_x, -0.14, 0.14);
             }
             if (std::fabs(rpc_y) > 1e-6) {
-                lead_pitch = std::clamp(pred_y * rpc_y, -0.25, 0.25);
+                lead_pitch = std::clamp(pred_y * rpc_y, -0.10, 0.10);
             }
             if (impl->cfg->controller_enabled.load(std::memory_order_relaxed) &&
                 (std::fabs(impl->look.stick_speed_yaw) > 1e-5 || std::fabs(impl->look.stick_speed_pitch) > 1e-5)) {

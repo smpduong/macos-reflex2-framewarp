@@ -24,12 +24,12 @@ struct Config {
     std::atomic<bool>  movement_warp{false};        // Follow 1st-person camera translation
     std::atomic<bool>  controller_enabled{true};    // Right-stick turn prediction
     std::atomic<bool>  fg_warp_enabled{true};       // Pair Frame Warp with MetalFX Frame Interpolation
-    std::atomic<bool>  hud_preserve{false};         // Ctrl+Opt+H: SDR-only HUD isolation (OFF by default: HDR backbuf is post-tonemap!)
+    std::atomic<bool>  hud_preserve{true};          // Ctrl+Opt+H: HUDless isolation + smoothstep cover gate (fixes dragging & HUD ghosting!)
     std::atomic<bool>  low_latency_queue{true};     // Cap CAMetalLayer to 2 drawables (~15-20ms lower latency)
     std::atomic<bool>  match_macos_accel{true};     // Use 1000Hz CGEventTap accelerated deltas (matches Cyberpunk NSEvent.deltaX!)
     std::atomic<int>   extra_fps{0};                // Extra Frames target FPS (0 = off, 120/240/etc.)
     std::atomic<int>   input_delay_ms{0};           // 0..50 ms: aim warp slightly in past for smaller edge strips
-    std::atomic<float> draw_ahead{0.70f};           // 0.0..2.0 (PageUp/PageDown +/- 0.10)
+    std::atomic<float> draw_ahead{0.55f};           // 0.0..2.0 (PageUp/PageDown +/- 0.10; 0.55 default matches chasmlol)
     std::atomic<float> edge_blur{0.35f};            // 0.0..2.0 subtle directional edge blend (never blurs valid interior)
     std::atomic<float> viewmodel_metres{0.0f};      // Near-depth exclusion threshold (0 = off; raise in F9/Ctrl+Opt+M menu if synced)
     std::atomic<bool>  gun_held_still{true};        // Stabilize weapon plane under Draw Ahead

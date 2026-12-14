@@ -14,8 +14,11 @@ struct ExtraFramesOverlay::Impl {
     id<MTLCommandQueue>        queue      = nil;
     id<MTLRenderPipelineState> blit_pso   = nil;
     __weak NSWindow*           host_win   = nil;
+    __weak CAMetalLayer*       game_layer = nil;
     NSWindow*                  overlay    = nil;
     CAMetalLayer*              layer      = nil;
+    MTLPixelFormat             pixel_fmt  = MTLPixelFormatRGBA16Float;
+    id                         resign_obs = nil;
     Config*                    cfg        = nullptr;
     Telemetry*                 telemetry  = nullptr;
 
@@ -45,20 +48,24 @@ ExtraFramesOverlay::~ExtraFramesOverlay() {
     impl_ = nullptr;
 }
 
-bool ExtraFramesOverlay::init(id<MTLDevice> device, NSWindow* host_window, Config* cfg, Telemetry* telemetry) {
+bool ExtraFramesOverlay::init(id<MTLDevice> device, NSWindow* host_window, Config* cfg, Telemetry* telemetry,
+                              CAMetalLayer* game_layer) {
     if (!device || !cfg) return false;
-    impl_->device    = device;
-    impl_->host_win  = host_window;
-    impl_->cfg       = cfg;
-    impl_->telemetry = telemetry;
-    impl_->queue     = [device newCommandQueue];
+    impl_->device     = device;
+    impl_->host_win   = host_window;
+    impl_->game_layer = game_layer;
+    impl_->cfg        = cfg;
+    impl_->telemetry  = telemetry;
+    impl_->pixel_fmt  = (game_layer && game_layer.pixelFormat != MTLPixelFormatInvalid)
+                            ? game_layer.pixelFormat : MTLPixelFormatRGBA16Float;
+    impl_->queue      = [device newCommandQueue];
     impl_->queue.label = @"FrameWarp.ExtraQueue";
 
     if (!impl_->warp_engine.init(device)) {
         return false;
     }
 
-    // Build simple blit PSO for copying warped texture into overlay CAMetalLayer drawable
+    // Build simple blit PSO matching the game's EXACT CAMetalLayer pixelFormat (preserves HDR/PQ/EDR!)
     NSError* err = nil;
     NSString* src = [NSString stringWithUTF8String:fw_shaders::k_lab_scene_metal];
     id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
@@ -67,7 +74,7 @@ bool ExtraFramesOverlay::init(id<MTLDevice> device, NSWindow* host_window, Confi
     MTLRenderPipelineDescriptor* rpd = [[MTLRenderPipelineDescriptor alloc] init];
     rpd.vertexFunction   = [lib newFunctionWithName:@"lab_blit_vs"];
     rpd.fragmentFunction = [lib newFunctionWithName:@"lab_blit_fs"];
-    rpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+    rpd.colorAttachments[0].pixelFormat = impl_->pixel_fmt;
     impl_->blit_pso = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
     if (!impl_->blit_pso) return false;
 
@@ -104,9 +111,20 @@ bool ExtraFramesOverlay::init(id<MTLDevice> device, NSWindow* host_window, Confi
         NSView* view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, contentRect.size.width, contentRect.size.height)];
 
         CAMetalLayer* ml = [CAMetalLayer layer];
+        ml.name = @"FrameWarp.ExtraLayer";
         ml.device = device;
-        ml.pixelFormat = MTLPixelFormatRGBA16Float;
-        ml.wantsExtendedDynamicRangeContent = YES;
+        ml.pixelFormat = impl_ptr->pixel_fmt;
+        // Mirror Cyberpunk's exact HDR colorspace, EDR flag, and EDR metadata so HDR NEVER looks washed out!
+        CAMetalLayer* gl = impl_ptr->game_layer;
+        if (gl) {
+            ml.wantsExtendedDynamicRangeContent = gl.wantsExtendedDynamicRangeContent;
+            if (gl.colorspace) ml.colorspace = gl.colorspace;
+            if (@available(macOS 10.15, *)) {
+                ml.EDRMetadata = gl.EDRMetadata;
+            }
+        } else {
+            ml.wantsExtendedDynamicRangeContent = YES;
+        }
         ml.framebufferOnly = NO;
         ml.maximumDrawableCount = 2;
         ml.displaySyncEnabled = NO;
@@ -117,6 +135,16 @@ bool ExtraFramesOverlay::init(id<MTLDevice> device, NSWindow* host_window, Confi
         view.layer = ml;
         view.wantsLayer = YES;
         win.contentView = view;
+
+        // Immediately hide overlay on Cmd+Tab / app deactivation
+        impl_ptr->resign_obs = [[NSNotificationCenter defaultCenter]
+            addObserverForName:NSApplicationDidResignActiveNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification* /*note*/) {
+                        impl_ptr->visible.store(false, std::memory_order_relaxed);
+                        if (win.isVisible) [win orderOut:nil];
+                    }];
 
         impl_ptr->overlay = win;
         impl_ptr->layer   = ml;
@@ -137,6 +165,10 @@ void ExtraFramesOverlay::shutdown() {
     if (!impl_->running.exchange(false, std::memory_order_acq_rel)) return;
     if (impl_->worker.joinable()) impl_->worker.join();
 
+    if (impl_->resign_obs) {
+        [[NSNotificationCenter defaultCenter] removeObserver:impl_->resign_obs];
+        impl_->resign_obs = nil;
+    }
     NSWindow* win = impl_->overlay;
     impl_->overlay = nil;
     impl_->layer   = nil;
@@ -191,7 +223,8 @@ void ExtraFramesOverlay::sync_with_host_window(bool want_visible) {
             ml.drawableSize = CGSizeMake(rect.size.width * scale, rect.size.height * scale);
         }
         if (!ov.isVisible) {
-            [host addChildWindow:ov ordered:NSWindowAbove];
+            // Do NOT attach as childWindow (avoids tainting Cyberpunk's Fullscreen Space window group!)
+            ov.level = host.level + 1;
             [ov orderFront:nil];
         }
     };
@@ -248,7 +281,7 @@ void ExtraFramesOverlay::Impl::worker_loop() {
             uint32_t w = uint32_t(snap.colour.width);
             uint32_t h = uint32_t(snap.colour.height);
             if (!out_tex || out_w != w || out_h != h) {
-                MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pixel_fmt
                                                                                              width:w
                                                                                             height:h
                                                                                          mipmapped:NO];
@@ -276,7 +309,8 @@ void ExtraFramesOverlay::Impl::worker_loop() {
                 snap.has_prev ? &snap.prev_v2c : nullptr);
 
             id<MTLCommandBuffer> cmd = [queue commandBuffer];
-            cmd.label = @"FrameWarp.ExtraFrame";
+            // Sentinel label tells hook_present_drawable NOT to double-warp or pop game FIFO!
+            cmd.label = @"FrameWarp.ExtraPresent";
 
             WarpRequest req{};
             req.colour           = snap.colour;

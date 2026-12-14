@@ -39,6 +39,7 @@ struct MetalWarpEngine::Impl {
     id<MTLComputePipelineState> pso_comp    = nil;
     id<MTLComputePipelineState> pso_osd     = nil;
     id<MTLComputePipelineState> pso_snap    = nil;
+    id<MTLComputePipelineState> pso_dup     = nil;
 
     // 4-slot ring buffer of internal working resources so up to 4 concurrent in-flight
     // GPU command buffers (e.g. triple-buffered 4K / 2x MetalFX FG) NEVER overwrite each other!
@@ -187,7 +188,8 @@ bool MetalWarpEngine::init(id<MTLDevice> device) {
         !make_pso("fw_hud_cover",            impl_->pso_cover) ||
         !make_pso("fw_composite_final",      impl_->pso_comp) ||
         !make_pso("fw_draw_osd",             impl_->pso_osd) ||
-        !make_pso("fw_snap_sidebyside",      impl_->pso_snap)) {
+        !make_pso("fw_snap_sidebyside",      impl_->pso_snap) ||
+        !make_pso("fw_detect_fi_dup",        impl_->pso_dup)) {
         return false;
     }
 
@@ -207,6 +209,7 @@ void MetalWarpEngine::shutdown() {
     impl_->pso_comp = nil;
     impl_->pso_osd = nil;
     impl_->pso_snap = nil;
+    impl_->pso_dup = nil;
     impl_->lib = nil;
     for (uint32_t i = 0; i < Impl::kRingSlots; ++i) {
         impl_->warp_field[i] = nil;
@@ -462,6 +465,21 @@ void MetalWarpEngine::encode_snap_sidebyside(id<MTLCommandBuffer> cmdBuf,
     [enc setTexture:out_rgba8 atIndex:2];
     [enc setBytes:&sp length:sizeof(sp) atIndex:0];
     dispatch_2d(enc, sp.out_size[0], sp.out_size[1]);
+    [enc endEncoding];
+}
+
+void MetalWarpEngine::encode_detect_fi_dup(id<MTLCommandBuffer> cmdBuf,
+                                           id<MTLTexture> interp_tex,
+                                           id<MTLTexture> real_tex,
+                                           id<MTLBuffer> out_float_buf) {
+    if (!ready_ || !impl_->pso_dup || !cmdBuf || !interp_tex || !real_tex || !out_float_buf) return;
+    id<MTLComputeCommandEncoder> enc = [cmdBuf computeCommandEncoder];
+    enc.label = @"FrameWarp.DetectFiDup";
+    [enc setComputePipelineState:impl_->pso_dup];
+    [enc setTexture:interp_tex atIndex:0];
+    [enc setTexture:real_tex atIndex:1];
+    [enc setBuffer:out_float_buf offset:0 atIndex:0];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
     [enc endEncoding];
 }
 

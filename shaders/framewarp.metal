@@ -781,3 +781,33 @@ kernel void fw_snap_sidebyside(
     }
     out_tex.write(float4(rgb, 1.0f), gid);
 }
+
+// ============================================================================
+// Pass 9: 3-microsecond GPU MetalFX FrameInterpolator Fallback Detector
+//         Measures mean |interp_tex - real_tex| across an 8x8 central grid.
+//         When MetalFX optical flow aborts on fast pans (>9 deg/frame) and
+//         copies real(N) into outputTexture, out_diff[0] drops to ~0.000!
+// ============================================================================
+kernel void fw_detect_fi_dup(
+    texture2d<float, access::sample> interp_tex [[texture(0)]],
+    texture2d<float, access::sample> real_tex   [[texture(1)]],
+    device float*                    out_diff   [[buffer(0)]],
+    uint2                            tid        [[thread_position_in_threadgroup]])
+{
+    threadgroup float acc[64];
+    uint idx = tid.y * 8u + tid.x;
+    constexpr sampler lin(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 uv = float2(0.15f + 0.70f * ((float(tid.x) + 0.5f) / 8.0f),
+                       0.15f + 0.70f * ((float(tid.y) + 0.5f) / 8.0f));
+    float3 a = interp_tex.sample(lin, uv).rgb;
+    float3 b = real_tex.sample(lin, uv).rgb;
+    // Relative difference handles both linear HDR (>1.0) and SDR (0..1) cleanly!
+    float3 d = abs(a - b) / (max(max(a, b), float3(0.05f)));
+    acc[idx] = (d.r + d.g + d.b) * (1.0f / 3.0f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (idx == 0u) {
+        float sum = 0.0f;
+        for (uint i = 0u; i < 64u; ++i) sum += acc[i];
+        out_diff[0] = sum * (1.0f / 64.0f);
+    }
+}

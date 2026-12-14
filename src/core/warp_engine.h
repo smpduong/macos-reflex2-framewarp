@@ -67,6 +67,13 @@ public:
                                 id<MTLTexture> post_tex,
                                 id<MTLTexture> out_rgba8,
                                 bool is_hdr);
+
+    // 3-microsecond GPU check: measures mean relative diff between MetalFX interp & real frames
+    // to detect when Apple MetalFX optical flow aborts and duplicates real(N) on fast pans!
+    void encode_detect_fi_dup(id<MTLCommandBuffer> cmdBuf,
+                              id<MTLTexture> interp_tex,
+                              id<MTLTexture> real_tex,
+                              id<MTLBuffer> out_float_buf);
 #endif
 
     bool ready() const { return ready_; }

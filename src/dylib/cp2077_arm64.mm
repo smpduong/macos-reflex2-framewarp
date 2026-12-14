@@ -363,7 +363,7 @@ static void* detour_set_frame_camera(void* frame, void* camera) {
         auto filter_vel = [](double prev, double cur) -> double {
             if (std::fabs(cur) < 1e-3 || (prev * cur) < 0.0) return 0.0;
             if (std::fabs(cur) < std::fabs(prev)) return cur;
-            return prev * 0.25 + cur * 0.75;
+            return prev * 0.45 + cur * 0.55;
         };
         impl->smooth_vx = filter_vel(impl->smooth_vx, vx);
         impl->smooth_vy = filter_vel(impl->smooth_vy, vy);

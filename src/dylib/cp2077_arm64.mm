@@ -285,6 +285,12 @@ static RedEulerAngles detour_look_turn(void* self, float* step, float* zoom, voi
     impl->look.look_calls++;
     impl->looks_since_cam++;
     impl->look.zoom = (zoom && *zoom > 0.01f) ? double(*zoom) : 1.0;
+    if (!sticked) {
+        impl->look.cum_said_x    += said[0];
+        impl->look.cum_said_y    += said[1];
+        impl->look.cum_yaw_deg   += double(out.yaw);
+        impl->look.cum_pitch_deg += double(out.pitch);
+    }
 
     // On macOS, Cyberpunk's CameraMouseX/Y come from NSEvent.deltaX/deltaY (matching CGEventTap!).
     // Note: in REDengine, Y action is flipped relative to screen Y (+Y up vs +Y down).

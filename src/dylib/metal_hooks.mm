@@ -73,6 +73,10 @@ struct BurstFrameMeta {
     double   calib_x        = 0.0;
     double   calib_y        = 0.0;
     uint32_t hud_mode       = 0;
+    int64_t  raw_mx         = 0;
+    int64_t  raw_my         = 0;
+    double   cum_said_x     = 0.0;
+    double   cum_yaw_deg    = 0.0;
 };
 
 struct PreHudSlot {
@@ -233,7 +237,8 @@ struct HookState {
     static constexpr uint32_t kBurstH     = 400;
     std::atomic<int>     burst_state{0};   // 0=idle, 1=armed/recording, 2=writing
     std::atomic<bool>    burst_auto_arm{false};
-    std::atomic<bool>    burst_auto_done{false};
+    std::atomic<uint32_t> burst_auto_count{0};
+    std::atomic<uint64_t> burst_last_auto_us{0};
     std::atomic<uint32_t> burst_captured{0};
     std::atomic<uint64_t> burst_saved_us{0};
     id<MTLTexture>       burst_tex[kBurstCount] = {};
@@ -470,7 +475,8 @@ static void save_burst_async(HookState* s) {
             FILE* csv = fopen([csvPath UTF8String], "w");
             if (csv) {
                 fprintf(csv, "idx,present_us,dt_ms,fi_num,interp,da,gpu_age_ms,warp_deg,dyaw_deg,dpitch_deg,"
-                             "ref_mx,ref_my,cur_mx,cur_my,lead_yaw_deg,lead_pitch_deg,calib_x,calib_y,hud_mode\n");
+                             "ref_mx,ref_my,cur_mx,cur_my,lead_yaw_deg,lead_pitch_deg,calib_x,calib_y,hud_mode,"
+                             "raw_mx,raw_my,cum_said_x,cum_yaw_deg\n");
             }
 
             uint64_t prev_t = 0;
@@ -506,12 +512,13 @@ static void save_burst_async(HookState* s) {
                     const BurstFrameMeta& m = *metas[i];
                     double dt_ms = (prev_t > 0 && m.present_us > prev_t) ? (double(m.present_us - prev_t) * 1e-3) : 0.0;
                     prev_t = m.present_us;
-                    fprintf(csv, "%u,%llu,%.3f,%llu,%d,%d,%.3f,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%.4f,%.4f,%.6f,%.6f,%u\n",
+                    fprintf(csv, "%u,%llu,%.3f,%llu,%d,%d,%.3f,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%.4f,%.4f,%.6f,%.6f,%u,%lld,%lld,%.3f,%.4f\n",
                             i, (unsigned long long)m.present_us, dt_ms, (unsigned long long)m.fi_num,
                             m.is_interp ? 1 : 0, m.has_da ? 1 : 0,
                             double(m.gpu_age_us) * 1e-3, m.warp_deg, m.dyaw_deg, m.dpitch_deg,
                             m.ref_mx, m.ref_my, m.cur_mx, m.cur_my,
-                            m.lead_yaw_deg, m.lead_pitch_deg, m.calib_x, m.calib_y, m.hud_mode);
+                            m.lead_yaw_deg, m.lead_pitch_deg, m.calib_x, m.calib_y, m.hud_mode,
+                            (long long)m.raw_mx, (long long)m.raw_my, m.cum_said_x, m.cum_yaw_deg);
                 }
             }
             if (csv) fclose(csv);
@@ -1345,6 +1352,15 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
             bmeta->dpitch_deg = dpitch * 57.29578f;
             bmeta->cur_mx     = cur_mx;
             bmeta->cur_my     = cur_my;
+            int64_t rmx = 0, rmy = 0;
+            s->input->latest_raw_mouse(rmx, rmy);
+            bmeta->raw_mx = rmx;
+            bmeta->raw_my = rmy;
+            if (s->cp_hooks) {
+                LookTelemetry lt = s->cp_hooks->latest_look();
+                bmeta->cum_said_x  = lt.cum_said_x;
+                bmeta->cum_yaw_deg = lt.cum_yaw_deg;
+            }
         }
         if (sample_us > 0 && s->diag_lines > 0 && s->diag_lines < 60 && deg > 0.25f) {
             std::lock_guard<std::mutex> lk(s->mtx);
@@ -1358,14 +1374,18 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     WarpMatricesGPU init_mats{};
     make_mats(init_mats, 0ULL);
 
-    // Auto-arm 16-frame 90 FPS burst on first real camera pan when FRAMEWARP_SNAP_BURST=1 is set!
+    // Auto-arm up to 3 fast-swipe 90 FPS bursts (3s cooldown, warp_deg >= 3.0 deg) when FRAMEWARP_SNAP_BURST=1!
     if (s->burst_auto_arm.load(std::memory_order_relaxed) &&
-        !s->burst_auto_done.load(std::memory_order_relaxed) &&
         s->calib_samples_x >= 3 &&
-        s->telemetry && s->telemetry->last_warp_deg.load(std::memory_order_relaxed) >= 1.2f &&
         s->burst_state.load(std::memory_order_relaxed) == 0) {
-        s->burst_auto_done.store(true, std::memory_order_relaxed);
-        trigger_frame_burst();
+        uint32_t cnt  = s->burst_auto_count.load(std::memory_order_relaxed);
+        uint64_t last = s->burst_last_auto_us.load(std::memory_order_relaxed);
+        float    wdeg = s->telemetry ? s->telemetry->last_warp_deg.load(std::memory_order_relaxed) : 0.0f;
+        if (cnt < 3 && wdeg >= 3.0f && (last == 0 || (now > last && (now - last) >= 3000000ULL))) {
+            s->burst_auto_count.store(cnt + 1, std::memory_order_relaxed);
+            s->burst_last_auto_us.store(now, std::memory_order_relaxed);
+            trigger_frame_burst();
+        }
     }
 
     // Arm Apple Silicon UMA Late-Latch Gate right before encoding the warp!

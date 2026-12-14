@@ -32,6 +32,10 @@ struct LookTelemetry {
     uint64_t look_calls        = 0;
     uint64_t cam_calls         = 0;
     uint64_t gun_held_count    = 0;
+    double   cum_said_x        = 0.0;
+    double   cum_said_y        = 0.0;
+    double   cum_yaw_deg       = 0.0;
+    double   cum_pitch_deg     = 0.0;
 };
 
 struct DrawAheadState {

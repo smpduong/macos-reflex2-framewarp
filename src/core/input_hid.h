@@ -63,6 +63,8 @@ public:
     uint64_t latest_mouse(int64_t& sum_x, int64_t& sum_y, uint64_t* out_us = nullptr) const;
     // Full sub-pixel double precision cumulative counts (zero 0.13-deg integer stair-stepping!).
     uint64_t latest_mouse_f(double& sum_x, double& sum_y, uint64_t* out_us = nullptr) const;
+    // Direct read of raw IOHIDManager cumulative counts (independent of CGEventTap acceleration!).
+    uint64_t latest_raw_mouse(int64_t& sum_x, int64_t& sum_y, uint64_t* out_us = nullptr) const;
 
     // Returns cumulative mouse counts at a specific sequence number (for Phase 4 Draw Ahead).
     bool mouse_at_seq(uint64_t seq, int64_t& sum_x, int64_t& sum_y, uint64_t* out_us = nullptr) const;

@@ -314,6 +314,15 @@ uint64_t RawInputCapture::latest_mouse_f(double& sum_x, double& sum_y, uint64_t*
     return seq;
 }
 
+uint64_t RawInputCapture::latest_raw_mouse(int64_t& sum_x, int64_t& sum_y, uint64_t* out_us) const {
+    uint64_t seq = count_.load(std::memory_order_acquire);
+    const MouseReport& r = ring_[seq % kRingSize];
+    sum_x = r.sum_x;
+    sum_y = r.sum_y;
+    if (out_us) *out_us = r.us;
+    return seq;
+}
+
 bool RawInputCapture::mouse_at_seq(uint64_t seq, int64_t& sum_x, int64_t& sum_y, uint64_t* out_us) const {
     bool use_acc = using_accel_stream();
     const MouseReport* rb = use_acc ? accel_ring_ : ring_;

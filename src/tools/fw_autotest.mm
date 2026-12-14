@@ -300,6 +300,23 @@ int main(int argc, char** argv) {
     fflush(stdout);
     sleep_ms(wait_sec * 1000);
 
+    // Quick capability handshake so we detect stale dylibs or paused menus immediately!
+    if (!use_cgevent) {
+        unlink("/tmp/fw_pong.txt");
+        send_fw_cmd("ping");
+        std::string pong = wait_for_file("/tmp/fw_pong.txt", 1200);
+        if (pong.empty()) {
+            fprintf(stderr, "[Autotest] ERROR: Running Cyberpunk instance did not reply to 'ping' (stale dylib build or game not running).\n");
+            fprintf(stderr, "           Quit & relaunch Cyberpunk with './scripts/run_test_bundle.sh 5' so the updated dylib is loaded.\n");
+            return 2;
+        }
+        printf("[Autotest] Handshake OK: %s\n", pong.c_str());
+        if (pong.find("look=0") != std::string::npos) {
+            fprintf(stderr, "[Autotest] ERROR: Phase 4 look_turn hook is OFF (Bundle 1?). Launch with Bundle 5 for in-process sweeps.\n");
+            return 2;
+        }
+    }
+
     // Pause automatic fast-swipe bursts so they never collide with our timed bursts
     send_fw_cmd("auto_burst 0");
     sleep_ms(120);

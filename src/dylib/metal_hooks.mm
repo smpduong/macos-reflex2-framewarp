@@ -1541,6 +1541,9 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         if (s->extra_inited && s->extra_overlay.active()) {
             s->extra_overlay.sync_with_host_window(false);
         }
+        // Abort any half-finished burst so a pause/alt-tab never spans 40s or blocks autotest!
+        int exp_b = 1;
+        s->burst_state.compare_exchange_strong(exp_b, 0, std::memory_order_acq_rel);
         std::lock_guard<std::mutex> lk(s->mtx);
         s->mouse_is_turning = false;
         s->status.mouse_is_turning = false;
@@ -2280,7 +2283,12 @@ bool is_cursor_hidden() {
 void trigger_frame_burst(const char* label) {
     if (!g_state) return;
     int expected = 0;
-    if (g_state->burst_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+    bool armed = g_state->burst_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel);
+    // Allow explicit named autotest triggers to preempt a stale/half-finished recording burst (state==1)
+    if (!armed && label && *label && expected == 1) {
+        armed = true;
+    }
+    if (armed) {
         {
             std::lock_guard<std::mutex> lk(g_state->mtx);
             g_state->burst_label = (label && *label) ? std::string(label) : std::string();

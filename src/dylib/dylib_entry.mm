@@ -479,7 +479,16 @@ static void metal_framewarp_dylib_init() {
             char verb[64] = {}, a1[256] = {}, a2[64] = {}, a3[64] = {}, a4[64] = {}, a5[256] = {};
             int got = sscanf(line, "%63s %255s %63s %63s %63s %255s", verb, a1, a2, a3, a4, a5);
             if (got < 1) continue;
-            if (strcmp(verb, "snap") == 0) {
+            if (strcmp(verb, "ping") == 0) {
+                if (FILE* pf = fopen("/tmp/fw_pong.tmp", "w")) {
+                    fprintf(pf, "v2_sweep look=%d cam=%d hidden=%d\n",
+                            (g_cp_hooks && g_cp_hooks->look_hooked()) ? 1 : 0,
+                            (g_cp_hooks && g_cp_hooks->camera_hooked()) ? 1 : 0,
+                            is_cursor_hidden() ? 1 : 0);
+                    fclose(pf);
+                    rename("/tmp/fw_pong.tmp", "/tmp/fw_pong.txt");
+                }
+            } else if (strcmp(verb, "snap") == 0) {
                 trigger_frame_burst(got >= 2 ? a1 : nullptr);
             } else if (strcmp(verb, "warp") == 0 && got >= 2 && g_cfg) {
                 g_cfg->enabled.store(atoi(a1) != 0, std::memory_order_relaxed);

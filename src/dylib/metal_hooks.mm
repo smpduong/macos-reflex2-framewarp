@@ -28,8 +28,9 @@ namespace {
 // Verified against warp_diag.log: Cyberpunk pipelines ~1 frame deep, so each MTLFXFrameInterpolator
 // encode pushes [N-interp, N-real] and presentDrawable: pops them in exact FIFO order!
 struct QueuedPresent {
-    id<MTLTexture>   hudless_color   = nil;
-    id<MTLTexture>   depth           = nil;
+    id<MTLTexture>   hudless_color     = nil;
+    id<MTLTexture>   alt_hudless_color = nil; // Paired real/interp counterpart for automatic phase verification!
+    id<MTLTexture>   depth             = nil;
     id<MTLTexture>   ui_tex          = nil;
     bool             ui_composited   = false;
     bool             is_interp       = false;
@@ -166,6 +167,9 @@ struct HookState {
     uint32_t             diag_lines        = 0;
     bool                 diag_mats_dumped  = false;
     bool                 hdr_probe_done    = false;
+    // Automatic HUDless compatibility & phase check result:
+    //  0 = pending, 1 = primary hudless matches backbuf 1:1, 2 = swapped (use alt_hudless), -1 = incompatible HDR space
+    std::atomic<int>     hud_verify_mode{0};
     DrawAheadState       prev_handed{};
     double               prev_calib_lead_yaw   = 0.0;
     double               prev_calib_lead_pitch = 0.0;
@@ -360,8 +364,10 @@ static void compute_delta_angles(HookState* s, int64_t ref_x, int64_t ref_y, uin
     double rpc_x = s->status.calib_rad_per_count_x;
     double rpc_y = s->status.calib_rad_per_count_y;
 
-    // Prefer Phase 4 exact Cyberpunk look_turn calibration if hooked!
-    if (s->cp_hooks && s->cp_hooks->look_hooked()) {
+    // CRITICAL: Keep MetalFX's CGEventTap-unit calibration (`calib_rad_per_count_x/y`) whenever available!
+    // Cyberpunk's `look_turn` action (`said[0]`) is in Retina/internal action units (~2x different from
+    // CGEventTap counts), so overriding `rpc_x/y` with `lt.rad_per_count_x` caused 2x warp overshoot!
+    if (s->calib_samples_x == 0 && s->cp_hooks && s->cp_hooks->look_hooked()) {
         LookTelemetry lt = s->cp_hooks->latest_look();
         if (lt.mouse_turns_view && std::fabs(lt.rad_per_count_x) > 1e-6) {
             rpc_x = lt.rad_per_count_x;
@@ -644,8 +650,9 @@ static void hook_fi_encode(id self, SEL _cmd, id cmdBufObj) {
             uint64_t interp_cam_t = (mid_t > lag) ? (mid_t - lag) : 0ULL;
 
             QueuedPresent q_interp{};
-            q_interp.hudless_color  = ownedInterp; // Exact HUDless interpolated frame (blitted right after g_orig_fi_encode!)
-            q_interp.depth          = ownedDepth;
+            q_interp.hudless_color     = ownedInterp; // Exact HUDless interpolated frame (blitted right after g_orig_fi_encode!)
+            q_interp.alt_hudless_color = ownedColor;  // Paired real frame for automatic phase verification!
+            q_interp.depth             = ownedDepth;
             q_interp.ui_tex         = s->latest.ui_tex;
             q_interp.ui_composited  = s->latest.ui_composited;
             q_interp.is_interp      = true;
@@ -670,8 +677,9 @@ static void hook_fi_encode(id self, SEL _cmd, id cmdBufObj) {
             }
 
             QueuedPresent q_real = q_interp;
-            q_real.hudless_color = ownedColor;
-            q_real.is_interp     = false;
+            q_real.hudless_color     = ownedColor;
+            q_real.alt_hudless_color = ownedInterp;
+            q_real.is_interp         = false;
             q_real.cam_time_us   = real_cam_t;
             if (matched_da) {
                 q_real.has_handed = true;
@@ -972,18 +980,24 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     // Copy current backbuffer into THIS command buffer's dedicated staging_color slot!
     blit_copy(cmdBuf, backbuf, stg_color);
 
-    // Optional one-shot HDR pixel probe (FRAMEWARP_INSPECT_HDR=1): logs actual pixel formats and
-    // samples 8 center pixels of backbuf vs MetalFX hudless to measure exact HDR tonemap transfer!
-    if (!s->hdr_probe_done && getenv("FRAMEWARP_INSPECT_HDR") &&
-        s->present_serial >= 120 && qframe.hudless_color &&
+    // Automatic one-shot HUDless phase & HDR color-space verification (runs once when active 3D starts):
+    // Compares 8 center pixels of backbuf against BOTH qframe.hudless_color AND qframe.alt_hudless_color.
+    // - If primary matches (mad < 0.04): enables HUD Pinning cleanly (mode=1)
+    // - If alt matches (mad < 0.04): auto-swaps [real,interp] phase (mode=2) so HUD Pinning has ZERO ghost/bounce!
+    // - If neither matches (e.g. HDR tonemap differs): auto-disables hud_mode=3 (mode=-1) to prevent ghosting,
+    //   and writes exact RGB values + ratios to <diag_log>.hdr_probe.txt for exact transfer-curve calibration!
+    if (!s->hdr_probe_done && s->calib_samples_x >= 3 && qframe.hudless_color &&
         qframe.hudless_color.width == w && qframe.hudless_color.height == h) {
         s->hdr_probe_done = true;
         MTLPixelFormat bfmt = backbuf.pixelFormat;
         MTLPixelFormat hfmt = qframe.hudless_color.pixelFormat;
+        id<MTLTexture> alt_tex = (qframe.alt_hudless_color && qframe.alt_hudless_color.width == w &&
+                                  qframe.alt_hudless_color.height == h) ? qframe.alt_hudless_color : nil;
         NSUInteger bpp_b = (bfmt == MTLPixelFormatRGBA16Float) ? 8 : 4;
         NSUInteger bpp_h = (hfmt == MTLPixelFormatRGBA16Float) ? 8 : 4;
         id<MTLBuffer> b_back = [s->device newBufferWithLength:8 * bpp_b options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_hudl = [s->device newBufferWithLength:8 * bpp_h options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_alt  = alt_tex ? [s->device newBufferWithLength:8 * bpp_h options:MTLResourceStorageModeShared] : nil;
         id<MTLBlitCommandEncoder> bl = [cmdBuf blitCommandEncoder];
         MTLOrigin org = MTLOriginMake(w / 2, h / 2, 0);
         MTLSize   sz  = MTLSizeMake(8, 1, 1);
@@ -991,6 +1005,10 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
                    toBuffer:b_back destinationOffset:0 destinationBytesPerRow:8 * bpp_b destinationBytesPerImage:8 * bpp_b];
         [bl copyFromTexture:qframe.hudless_color sourceSlice:0 sourceLevel:0 sourceOrigin:org sourceSize:sz
                    toBuffer:b_hudl destinationOffset:0 destinationBytesPerRow:8 * bpp_h destinationBytesPerImage:8 * bpp_h];
+        if (alt_tex && b_alt) {
+            [bl copyFromTexture:alt_tex sourceSlice:0 sourceLevel:0 sourceOrigin:org sourceSize:sz
+                       toBuffer:b_alt destinationOffset:0 destinationBytesPerRow:8 * bpp_h destinationBytesPerImage:8 * bpp_h];
+        }
         [bl endEncoding];
         bool is_i = is_fg_interp;
         [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> /*cb*/) {
@@ -1010,36 +1028,60 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
                     r = p[px*4+0] / 255.0f; g = p[px*4+1] / 255.0f; b = p[px*4+2] / 255.0f;
                 }
             };
+            double mad_prim = 0.0, mad_alt = 999.0;
+            if (b_alt) mad_alt = 0.0;
             std::string lpath = default_diag_log_path() + ".hdr_probe.txt";
             FILE* fp = fopen(lpath.c_str(), "w");
-            fprintf(stderr, "=== HDR PIXEL PROBE (interp=%d, backFmt=%lu, hudlessFmt=%lu, %ux%u) ===\n",
-                    is_i ? 1 : 0, (unsigned long)bfmt, (unsigned long)hfmt, w, h);
-            if (fp) {
-                fprintf(fp, "=== HDR PIXEL PROBE (interp=%d, backFmt=%lu, hudlessFmt=%lu, %ux%u) ===\n",
-                        is_i ? 1 : 0, (unsigned long)bfmt, (unsigned long)hfmt, w, h);
-                for (int px = 0; px < 8; ++px) {
-                    float br=0, bg=0, bb=0, hr=0, hg=0, hb=0;
-                    unpack_rgb([b_back contents], bfmt, px, br, bg, bb);
-                    unpack_rgb([b_hudl contents], hfmt, px, hr, hg, hb);
-                    fprintf(fp, "  px[%d]: backbuf=(%.4f, %.4f, %.4f) | hudless=(%.4f, %.4f, %.4f) | ratio=(%.3f, %.3f, %.3f)\n",
-                            px, br, bg, bb, hr, hg, hb,
-                            hr > 1e-4f ? br / hr : 0.0f, hg > 1e-4f ? bg / hg : 0.0f, hb > 1e-4f ? bb / hb : 0.0f);
+            for (int px = 0; px < 8; ++px) {
+                float br=0, bg=0, bb=0, hr=0, hg=0, hb=0, ar=0, ag=0, ab=0;
+                unpack_rgb([b_back contents], bfmt, px, br, bg, bb);
+                unpack_rgb([b_hudl contents], hfmt, px, hr, hg, hb);
+                double dp = (std::fabs(br - hr) + std::fabs(bg - hg) + std::fabs(bb - hb)) / 3.0;
+                mad_prim += dp;
+                if (b_alt) {
+                    unpack_rgb([b_alt contents], hfmt, px, ar, ag, ab);
+                    double da = (std::fabs(br - ar) + std::fabs(bg - ag) + std::fabs(bb - ab)) / 3.0;
+                    mad_alt += da;
                 }
+                if (fp) {
+                    fprintf(fp, "  px[%d]: back=(%.4f,%.4f,%.4f) | prim=(%.4f,%.4f,%.4f) ratio=(%.3f,%.3f,%.3f) | alt=(%.4f,%.4f,%.4f)\n",
+                            px, br, bg, bb, hr, hg, hb,
+                            hr > 1e-4f ? br / hr : 0.0f, hg > 1e-4f ? bg / hg : 0.0f, hb > 1e-4f ? bb / hb : 0.0f,
+                            ar, ag, ab);
+                }
+            }
+            mad_prim /= 8.0;
+            if (b_alt) mad_alt /= 8.0;
+            int mode = -1;
+            if (mad_prim < 0.04 && mad_prim <= mad_alt + 0.005) mode = 1;
+            else if (b_alt && mad_alt < 0.04) mode = 2;
+            s->hud_verify_mode.store(mode, std::memory_order_release);
+            fprintf(stderr, "[FrameWarp] HUDless Auto-Verify (interp=%d, backFmt=%lu, hudFmt=%lu, %ux%u): mad_prim=%.4f mad_alt=%.4f -> mode=%d\n",
+                    is_i ? 1 : 0, (unsigned long)bfmt, (unsigned long)hfmt, w, h, mad_prim, mad_alt, mode);
+            if (fp) {
+                fprintf(fp, "SUMMARY: interp=%d backFmt=%lu hudFmt=%lu %ux%u mad_prim=%.4f mad_alt=%.4f -> mode=%d\n",
+                        is_i ? 1 : 0, (unsigned long)bfmt, (unsigned long)hfmt, w, h, mad_prim, mad_alt, mode);
                 fclose(fp);
             }
         }];
     }
 
     // Determine colour input & HUD mode:
-    // Because qframe comes from the exact FIFO slot, qframe.hudless_color is the EXACT SAME HUDless
-    // scene as backbuf on BOTH real frames (fi.colorTexture) AND interpolated frames (fi.outputTexture)!
+    // Use verified phase-matched hudless_color when compatible (mode 1 = primary, mode 2 = alt counterpart).
+    // If HDR transfer spaces differ (mode -1) or probe hasn't verified yet (mode 0), warp backbuf cleanly
+    // so mismatched HUDless frames NEVER cause ghosting or bouncing!
     id<MTLTexture> colour_in = stg_color;
     id<MTLTexture> ui_in     = nil;
     HudMode        hud_mode  = HudMode::None;
 
     bool want_hud = s->cfg->hud_preserve.load(std::memory_order_relaxed);
-    if (want_hud && qframe.hudless_color && qframe.hudless_color.width == w && qframe.hudless_color.height == h) {
-        colour_in = qframe.hudless_color;
+    int  vmode    = s->hud_verify_mode.load(std::memory_order_acquire);
+    id<MTLTexture> matched_hudless = nil;
+    if (vmode == 1) matched_hudless = qframe.hudless_color;
+    else if (vmode == 2) matched_hudless = qframe.alt_hudless_color;
+
+    if (want_hud && matched_hudless && matched_hudless.width == w && matched_hudless.height == h) {
+        colour_in = matched_hudless;
         if (qframe.ui_tex && !qframe.ui_composited && qframe.ui_tex.width == w && qframe.ui_tex.height == h) {
             ui_in    = qframe.ui_tex;
             hud_mode = HudMode::SeparateStraight;
@@ -1208,9 +1250,15 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         }];
     }
 
-    // Extra Frames Overlay (Phase 3): publish fresh frame snapshot if enabled
+    // Extra Frames Overlay (Phase 3): ONLY initialize/show during active 3D gameplay!
+    // Never create an overlay window during boot/splash/main menu/loading/pause menus (prevents boot lockup!).
     int want_extra = s->cfg->extra_fps.load(std::memory_order_relaxed);
-    if (want_extra > 0) {
+    bool in_active_3d = g_cursor_hook_seen.load(std::memory_order_relaxed) &&
+                        g_cursor_hidden.load(std::memory_order_relaxed) &&
+                        s->calib_samples_x >= 2 &&
+                        qframe.encoded_us > 0 && now > qframe.encoded_us &&
+                        (now - qframe.encoded_us) < 150000ULL;
+    if (want_extra > 0 && in_active_3d) {
         if (!is_fg_interp) {
             if (!s->extra_inited) {
                 // Mirror Cyberpunk's exact CAMetalLayer format/colorspace/EDRMetadata so HDR never looks washed out!

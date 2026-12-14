@@ -376,10 +376,15 @@ static void* detour_set_frame_camera(void* frame, void* camera) {
             read_my = impl->last_look_my;
         }
 
-        double rpc_x = (impl->look.mouse_turns_view && std::fabs(impl->look.rad_per_count_x) > 1e-6)
-                           ? impl->look.rad_per_count_x : impl->fallback_rpc_x;
-        double rpc_y = (impl->look.mouse_turns_view && std::fabs(impl->look.rad_per_count_y) > 1e-6)
-                           ? impl->look.rad_per_count_y : impl->fallback_rpc_y;
+        // CRITICAL: Always prefer fallback_rpc_x/y (measured directly in rad / CGEventTap_count from MetalFX!)
+        // because Cyberpunk's internal CameraMouseX action (`said[0]`) is in Retina/internal action units (~2x
+        // different from CGEventTap counts), which previously caused 2x Draw Ahead & warp overshoot!
+        double rpc_x = (std::fabs(impl->fallback_rpc_x) > 1e-6)
+                           ? impl->fallback_rpc_x
+                           : (impl->look.mouse_turns_view ? impl->look.rad_per_count_x : 0.0);
+        double rpc_y = (std::fabs(impl->fallback_rpc_y) > 1e-6)
+                           ? impl->fallback_rpc_y
+                           : (impl->look.mouse_turns_view ? impl->look.rad_per_count_y : 0.0);
 
         double reach_us = double(impl->reach_us.load(std::memory_order_relaxed));
         double ahead_us = double(share) * reach_us - double(delay_ms) * 1000.0;

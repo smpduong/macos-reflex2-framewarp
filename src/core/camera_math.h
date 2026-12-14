@@ -231,6 +231,15 @@ inline void extract_view_rotation_delta(
     out_pitch_rad = std::atan2(double(rel.columns[1][2]), double(rel.columns[1][1]));
 }
 
+// Pure 3x3 LH world-to-view rotation matrix from REDengine Z-up Axes (matches Cyberpunk w2v basis exactly!).
+inline simd::float4x4 make_rot_w2v_lh(const Axes& a) {
+    simd::float4x4 m = matrix_identity_float4x4;
+    m.columns[0] = {float(a.right.x), float(a.up.x), float(a.fwd.x), 0.0f};
+    m.columns[1] = {float(a.right.y), float(a.up.y), float(a.fwd.y), 0.0f};
+    m.columns[2] = {float(a.right.z), float(a.up.z), float(a.fwd.z), 0.0f};
+    return m;
+}
+
 // Camera-origin pure-rotation warp matrices:
 //   to_drawn   = P_rend * inv(R) * inv(P_target)
 //   from_drawn = P_target * R * inv(P_rend)

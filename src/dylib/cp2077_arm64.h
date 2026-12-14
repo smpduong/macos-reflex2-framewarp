@@ -44,6 +44,9 @@ struct DrawAheadState {
     double   read_mx    = 0.0;
     double   read_my    = 0.0;
     uint64_t handed_us  = 0;
+    uint64_t seq        = 0;
+    Axes     drawn_axes{};
+    Axes     own_axes{};
     bool     valid      = false;
     views::Pose pose{};
 };

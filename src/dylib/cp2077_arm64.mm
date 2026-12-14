@@ -186,12 +186,14 @@ struct RedEulerAngles {
 
 struct HandedEntry {
     Axes     drawn{};
+    Axes     own{};
     double   own_q[4]   = {0, 0, 0, 1};
     double   lead_yaw   = 0.0;
     double   lead_pitch = 0.0;
     double   read_mx    = 0.0;
     double   read_my    = 0.0;
     uint64_t handed_us  = 0;
+    uint64_t seq        = 0;
     bool     valid      = false;
 };
 
@@ -444,14 +446,17 @@ static void* detour_set_frame_camera(void* frame, void* camera) {
             drawn = axes_from_redengine_quat(written);
         }
 
-        HandedEntry& he = impl->handed[impl->handed_count++ % CyberpunkARM64Hooks::Impl::kHandedSlots];
+        uint64_t seq_now = ++impl->handed_count;
+        HandedEntry& he = impl->handed[(seq_now - 1) % CyberpunkARM64Hooks::Impl::kHandedSlots];
         he.drawn      = drawn;
+        he.own        = own;
         memcpy(he.own_q, q, sizeof(he.own_q));
         he.lead_yaw   = lead_yaw;
         he.lead_pitch = lead_pitch;
         he.read_mx    = read_mx;
         he.read_my    = read_my;
         he.handed_us  = now;
+        he.seq        = seq_now;
         he.valid      = true;
 
         impl->ahead.lead_yaw   = lead_yaw;
@@ -459,6 +464,9 @@ static void* detour_set_frame_camera(void* frame, void* camera) {
         impl->ahead.read_mx    = read_mx;
         impl->ahead.read_my    = read_my;
         impl->ahead.handed_us  = now;
+        impl->ahead.seq        = seq_now;
+        impl->ahead.drawn_axes = drawn;
+        impl->ahead.own_axes   = own;
         impl->ahead.valid      = true;
     }
     return res;
@@ -666,6 +674,9 @@ bool CyberpunkARM64Hooks::match_handed_by_w2v(const simd::float4x4& w2v, DrawAhe
         out.read_mx    = best_he->read_mx;
         out.read_my    = best_he->read_my;
         out.handed_us  = best_he->handed_us;
+        out.seq        = best_he->seq;
+        out.drawn_axes = best_he->drawn;
+        out.own_axes   = best_he->own;
         out.valid      = true;
         return true;
     }

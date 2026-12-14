@@ -11,6 +11,7 @@ MODE="run"
 CUSTOM_GAME_DIR=""
 SKIP_INTRO=1
 
+EXTRA_GAME_ARGS=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --check)         MODE="check"; shift ;;
@@ -21,7 +22,7 @@ while [[ $# -gt 0 ]]; do
         --no-skip-intro) SKIP_INTRO=0; shift ;;
         --game-dir)      CUSTOM_GAME_DIR="$2"; shift 2 ;;
         -h|--help)
-            echo "Usage: $0 [--check | --probe | --scan | --prepare-sign | --restore-sign] [--no-skip-intro] [--game-dir PATH]"
+            echo "Usage: $0 [--check | --probe | --scan | --prepare-sign | --restore-sign] [--no-skip-intro] [--game-dir PATH] [extra Cyberpunk args...]"
             echo "  (default)        Launch Cyberpunk 2077 with libMetalFrameWarp.dylib (skips intro videos)"
             echo "  --no-skip-intro  Keep Cyberpunk's startup intro videos and breach screen"
             echo "  --check          Inspect Cyberpunk 2077 binary path, UUID, and code-signing entitlements"
@@ -30,7 +31,7 @@ while [[ $# -gt 0 ]]; do
             echo "  --prepare-sign   Ad-hoc re-sign local Steam binary with allow-jit for Phase 4 Draw Ahead (keeps SIP ON)"
             echo "  --restore-sign   Restore original CDPR-signed binary from .orig_backup"
             exit 0 ;;
-        *) echo "Unknown argument: $1" >&2; exit 1 ;;
+        *) EXTRA_GAME_ARGS+=("$1"); shift ;;
     esac
 done
 
@@ -41,6 +42,12 @@ if [[ "$SKIP_INTRO" -eq 1 ]]; then
     # Skips unskippable startup intro/warning videos, "Press Space to Breach", and loading-screen Bink videos
     GAME_ARGS+=(-skipStartScreen -noBinksOnLoadingScreens)
 fi
+for arg in "${EXTRA_GAME_ARGS[@]+"${EXTRA_GAME_ARGS[@]}"}"; do
+    # Avoid duplicating flags already added by SKIP_INTRO
+    if [[ "$arg" != "-skipStartScreen" && "$arg" != "-noBinksOnLoadingScreens" ]]; then
+        GAME_ARGS+=("$arg")
+    fi
+done
 
 find_cp2077_bin() {
     local candidates=()

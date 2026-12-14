@@ -42,7 +42,9 @@ if [[ $# -lt 1 ]]; then
     exit 0
 fi
 
-case "$1" in
+BUNDLE="$1"
+shift
+case "$BUNDLE" in
     1|baseline)
         echo "[Bundle 1: baseline] Separate UI Mask HUD Pin + CGEvent(Accel) + 2 Drawables + Delay 0ms + Crisp Edges"
         export FRAMEWARP_DIAG_LOG="$OUT_DIR/01_baseline.log"
@@ -53,7 +55,7 @@ case "$1" in
         export FRAMEWARP_EDGE_BLUR=0.0
         export FRAMEWARP_SNAP_BURST="${FRAMEWARP_SNAP_BURST:-1}"
         export FRAMEWARP_DISABLE_PHASE4=1
-        exec "$ROOT_DIR/scripts/launch_cp2077.sh"
+        exec "$ROOT_DIR/scripts/launch_cp2077.sh" "$@"
         ;;
 
     2|low-border)
@@ -66,7 +68,7 @@ case "$1" in
         export FRAMEWARP_EDGE_BLUR=0.0
         export FRAMEWARP_SNAP_BURST="${FRAMEWARP_SNAP_BURST:-1}"
         export FRAMEWARP_DISABLE_PHASE4=1
-        exec "$ROOT_DIR/scripts/launch_cp2077.sh"
+        exec "$ROOT_DIR/scripts/launch_cp2077.sh" "$@"
         ;;
 
     3|hdr-probe)
@@ -78,7 +80,7 @@ case "$1" in
         export FRAMEWARP_MATCH_ACCEL=1
         export FRAMEWARP_INPUT_DELAY=0
         export FRAMEWARP_DISABLE_PHASE4=1
-        exec "$ROOT_DIR/scripts/launch_cp2077.sh"
+        exec "$ROOT_DIR/scripts/launch_cp2077.sh" "$@"
         ;;
 
     4|extra-240)
@@ -90,7 +92,7 @@ case "$1" in
         export FRAMEWARP_FG_WARP=1
         export FRAMEWARP_EXTRA_FPS=240
         export FRAMEWARP_DISABLE_PHASE4=1
-        exec "$ROOT_DIR/scripts/launch_cp2077.sh"
+        exec "$ROOT_DIR/scripts/launch_cp2077.sh" "$@"
         ;;
 
     5|phase4-ahead)
@@ -105,7 +107,7 @@ case "$1" in
         export FRAMEWARP_EDGE_BLUR=0.0
         export FRAMEWARP_SNAP_BURST="${FRAMEWARP_SNAP_BURST:-1}"
         unset FRAMEWARP_DISABLE_PHASE4 || true
-        exec "$ROOT_DIR/scripts/launch_cp2077.sh"
+        exec "$ROOT_DIR/scripts/launch_cp2077.sh" "$@"
         ;;
 
     offline)

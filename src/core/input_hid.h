@@ -20,11 +20,13 @@ struct HotkeyEvent {
 using HotkeyCallback = std::function<void(const HotkeyEvent&)>;
 
 struct MouseReport {
-    int64_t  sum_x = 0;
-    int64_t  sum_y = 0;
-    int32_t  dx    = 0;
-    int32_t  dy    = 0;
-    uint64_t us    = 0;
+    int64_t  sum_x  = 0;
+    int64_t  sum_y  = 0;
+    double   sum_xf = 0.0;
+    double   sum_yf = 0.0;
+    int32_t  dx     = 0;
+    int32_t  dy     = 0;
+    uint64_t us     = 0;
 };
 
 struct StickState {
@@ -59,12 +61,16 @@ public:
 
     // Returns the latest sequence number (1-based) and writes the cumulative counts at that point.
     uint64_t latest_mouse(int64_t& sum_x, int64_t& sum_y, uint64_t* out_us = nullptr) const;
+    // Full sub-pixel double precision cumulative counts (zero 0.13-deg integer stair-stepping!).
+    uint64_t latest_mouse_f(double& sum_x, double& sum_y, uint64_t* out_us = nullptr) const;
 
     // Returns cumulative mouse counts at a specific sequence number (for Phase 4 Draw Ahead).
     bool mouse_at_seq(uint64_t seq, int64_t& sum_x, int64_t& sum_y, uint64_t* out_us = nullptr) const;
 
     // Returns cumulative mouse counts as of `target_us` (used for Input Delay & spaced FG aims).
     uint64_t mouse_at_time(uint64_t target_us, int64_t& sum_x, int64_t& sum_y) const;
+    // Sub-pixel double cumulative counts with linear timestamp interpolation between bracketing HID reports.
+    uint64_t mouse_at_time_f(uint64_t target_us, double& sum_x, double& sum_y) const;
 
     // Estimates instantaneous mouse count velocity (counts/sec) over the last `window_us` (default 5000 us).
     void mouse_velocity(double& vx, double& vy, uint64_t window_us = 5000) const;

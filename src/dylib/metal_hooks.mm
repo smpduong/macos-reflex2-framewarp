@@ -6,6 +6,7 @@
 
 #import <Cocoa/Cocoa.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <ImageIO/ImageIO.h>
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -16,9 +17,12 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <ctime>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <unordered_set>
+#include <vector>
 
 namespace fw {
 
@@ -42,11 +46,33 @@ struct QueuedPresent {
     uint64_t         encoded_us      = 0;
     uint64_t         frame_index     = 0;
     bool             has_handed      = false;
-    int64_t          handed_mx       = 0;
-    int64_t          handed_my       = 0;
+    double           handed_mx       = 0.0;
+    double           handed_my       = 0.0;
     uint64_t         handed_us       = 0;
     double           lead_yaw        = 0.0;
     double           lead_pitch      = 0.0;
+};
+
+struct BurstFrameMeta {
+    uint32_t idx            = 0;
+    uint64_t present_us     = 0;
+    uint64_t late_us        = 0;
+    uint64_t fi_num         = 0;
+    bool     is_interp      = false;
+    bool     has_da         = false;
+    int64_t  gpu_age_us     = 0;
+    float    warp_deg       = 0.0f;
+    float    dyaw_deg       = 0.0f;
+    float    dpitch_deg     = 0.0f;
+    double   ref_mx         = 0.0;
+    double   ref_my         = 0.0;
+    double   cur_mx         = 0.0;
+    double   cur_my         = 0.0;
+    double   lead_yaw_deg   = 0.0;
+    double   lead_pitch_deg = 0.0;
+    double   calib_x        = 0.0;
+    double   calib_y        = 0.0;
+    uint32_t hud_mode       = 0;
 };
 
 struct PreHudSlot {
@@ -108,8 +134,8 @@ struct HookState {
     id<MTLTexture>       frozen_ui      = nil;
     simd::float4x4       frozen_w2v     = matrix_identity_float4x4;
     simd::float4x4       frozen_v2c     = matrix_identity_float4x4;
-    int64_t              frozen_mouse_x = 0;
-    int64_t              frozen_mouse_y = 0;
+    double               frozen_mouse_x = 0.0;
+    double               frozen_mouse_y = 0.0;
 
     // GPU warp resources (lazily initialized on the game's MTLDevice)
     id<MTLDevice>        device       = nil;
@@ -191,20 +217,21 @@ struct HookState {
     // Separate full-res transparent UI render target (Cyberpunk 3456x2160 RGBA8Unorm_sRGB, load=Clear, depth=nil!)
     // Gives a 100% HDR10-exact alpha mask (0.0 on all 3D world pixels, >0 on all HUD elements)!
     id<MTLTexture>       captured_ui_tex = nil;
-    uint32_t             ui_probe_hud_px = 0;
-    uint32_t             ui_probe_bg_px  = 0;
-    // Temporal history snapshot for edge disocclusion inpainting (real 3D pixels when turning back!)
-    id<MTLTexture>       prev_back_tex   = nil;
-    int64_t              prev_back_mx    = 0;
-    int64_t              prev_back_my    = 0;
-    double               prev_back_ly    = 0.0;
-    double               prev_back_lp    = 0.0;
-    simd::float4x4       prev_back_v2c   = matrix_identity_float4x4;
-    uint64_t             prev_back_us    = 0;
-    bool                 prev_back_valid = false;
     DrawAheadState       prev_handed{};
     double               prev_calib_lead_yaw   = 0.0;
     double               prev_calib_lead_pitch = 0.0;
+
+    // 90 FPS GPU Side-by-Side (PRE-WARP | POST-WARP) Diagnostic Burst Recorder
+    static constexpr uint32_t kBurstCount = 16;
+    static constexpr uint32_t kBurstW     = 1280;
+    static constexpr uint32_t kBurstH     = 400;
+    std::atomic<int>     burst_state{0};   // 0=idle, 1=armed/recording, 2=writing
+    std::atomic<bool>    burst_auto_arm{false};
+    std::atomic<bool>    burst_auto_done{false};
+    std::atomic<uint32_t> burst_captured{0};
+    std::atomic<uint64_t> burst_saved_us{0};
+    id<MTLTexture>       burst_tex[kBurstCount] = {};
+    std::shared_ptr<BurstFrameMeta> burst_meta[kBurstCount];
 };
 
 static std::string default_diag_log_path() {
@@ -361,18 +388,153 @@ static void blit_copy(id<MTLCommandBuffer> cmdBuf, id<MTLTexture> src, id<MTLTex
     [blit endEncoding];
 }
 
-// Compute latest yaw/pitch radians from mouse delta since `ref_x, ref_y`,
-// subtracting any per-frame Phase 4 Draw Ahead lead already baked into the rendered frame.
-static void compute_delta_angles(HookState* s, int64_t ref_x, int64_t ref_y, uint64_t aim_time_us,
-                                 double baked_lead_yaw, double baked_lead_pitch,
-                                 float& out_dyaw, float& out_dpitch)
-{
-    int64_t cur_x = 0, cur_y = 0;
-    if (aim_time_us > 0) {
-        s->input->mouse_at_time(aim_time_us, cur_x, cur_y);
-    } else {
-        s->input->latest_mouse(cur_x, cur_y);
+static std::string default_snaps_dir() {
+    if (const char* env = getenv("FRAMEWARP_SNAP_DIR"); env && *env) return env;
+    Dl_info di{};
+    if (dladdr((const void*)&default_snaps_dir, &di) && di.dli_fname) {
+        NSString* dir    = [[NSString stringWithUTF8String:di.dli_fname] stringByDeletingLastPathComponent];
+        NSString* parent = [dir stringByDeletingLastPathComponent];
+        return std::string([[parent stringByAppendingPathComponent:@"test_results/snaps"] UTF8String]);
     }
+    return "/tmp/macos_framewarp_snaps";
+}
+
+static bool write_rgba8_png(const uint8_t* rgba, uint32_t w, uint32_t h, NSString* path) {
+    if (!rgba || !w || !h || !path) return false;
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    uint32_t bmInfo = uint32_t(kCGImageAlphaNoneSkipLast) | uint32_t(kCGBitmapByteOrder32Big);
+    CGContextRef ctx = CGBitmapContextCreate((void*)rgba, w, h, 8, w * 4, cs, bmInfo);
+    CGImageRef img = ctx ? CGBitmapContextCreateImage(ctx) : nullptr;
+    bool ok = false;
+    if (img) {
+        NSURL* url = [NSURL fileURLWithPath:path];
+        CGImageDestinationRef dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)url,
+                                                                     CFSTR("public.png"),
+                                                                     1, nullptr);
+        if (dest) {
+            CGImageDestinationAddImage(dest, img, nullptr);
+            ok = CGImageDestinationFinalize(dest);
+            CFRelease(dest);
+        }
+        CGImageRelease(img);
+    }
+    if (ctx) CGContextRelease(ctx);
+    if (cs)  CGColorSpaceRelease(cs);
+    return ok;
+}
+
+static void save_burst_async(HookState* s) {
+    if (!s) return;
+    // Copy textures + metadata handles so GPU ring isn't mutated during async disk write
+    std::vector<id<MTLTexture>> texs(HookState::kBurstCount);
+    std::vector<std::shared_ptr<BurstFrameMeta>> metas(HookState::kBurstCount);
+    for (uint32_t i = 0; i < HookState::kBurstCount; ++i) {
+        texs[i]  = s->burst_tex[i];
+        metas[i] = s->burst_meta[i];
+    }
+
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+        @autoreleasepool {
+            time_t tt = time(nullptr);
+            struct tm tm_now{};
+            localtime_r(&tt, &tm_now);
+            char stamp[32];
+            strftime(stamp, sizeof(stamp), "burst_%Y%m%d_%H%M%S", &tm_now);
+
+            NSString* baseDir = [NSString stringWithUTF8String:default_snaps_dir().c_str()];
+            NSString* outDir  = [baseDir stringByAppendingPathComponent:[NSString stringWithUTF8String:stamp]];
+            [[NSFileManager defaultManager] createDirectoryAtPath:outDir
+                                      withIntermediateDirectories:YES
+                                                       attributes:nil
+                                                            error:nil];
+
+            constexpr uint32_t W = HookState::kBurstW;
+            constexpr uint32_t H = HookState::kBurstH;
+            constexpr uint32_t N = HookState::kBurstCount;
+            std::vector<uint8_t> rgba(W * H * 4);
+
+            // Build a compact 2x8 contact sheet (each cell half-size: 640x200 -> 1280x1600 total)
+            constexpr uint32_t cw = W / 2;
+            constexpr uint32_t ch = H / 2;
+            constexpr uint32_t sheet_w = cw * 2;
+            constexpr uint32_t sheet_h = ch * 8;
+            std::vector<uint8_t> sheet(sheet_w * sheet_h * 4, 255);
+
+            NSString* csvPath = [outDir stringByAppendingPathComponent:@"burst_metrics.csv"];
+            FILE* csv = fopen([csvPath UTF8String], "w");
+            if (csv) {
+                fprintf(csv, "idx,present_us,dt_ms,fi_num,interp,da,gpu_age_ms,warp_deg,dyaw_deg,dpitch_deg,"
+                             "ref_mx,ref_my,cur_mx,cur_my,lead_yaw_deg,lead_pitch_deg,calib_x,calib_y,hud_mode\n");
+            }
+
+            uint64_t prev_t = 0;
+            for (uint32_t i = 0; i < N; ++i) {
+                id<MTLTexture> t = texs[i];
+                if (t) {
+                    [t getBytes:rgba.data()
+                    bytesPerRow:W * 4
+                     fromRegion:MTLRegionMake2D(0, 0, W, H)
+                    mipmapLevel:0];
+                    NSString* fp = [outDir stringByAppendingPathComponent:
+                                    [NSString stringWithFormat:@"frame_%02u.png", i]];
+                    write_rgba8_png(rgba.data(), W, H, fp);
+
+                    // Box-downsample 2x2 into contact sheet slot (col = i%2, row = i/2)
+                    uint32_t col = i % 2;
+                    uint32_t row = i / 2;
+                    for (uint32_t y = 0; y < ch; ++y) {
+                        for (uint32_t x = 0; x < cw; ++x) {
+                            const uint8_t* p00 = &rgba[((y * 2) * W + (x * 2)) * 4];
+                            const uint8_t* p10 = &rgba[((y * 2) * W + (x * 2 + 1)) * 4];
+                            const uint8_t* p01 = &rgba[((y * 2 + 1) * W + (x * 2)) * 4];
+                            const uint8_t* p11 = &rgba[((y * 2 + 1) * W + (x * 2 + 1)) * 4];
+                            uint8_t* dst = &sheet[((row * ch + y) * sheet_w + (col * cw + x)) * 4];
+                            for (int c = 0; c < 3; ++c) {
+                                dst[c] = uint8_t((int(p00[c]) + int(p10[c]) + int(p01[c]) + int(p11[c])) >> 2);
+                            }
+                            dst[3] = 255;
+                        }
+                    }
+                }
+                if (csv && metas[i]) {
+                    const BurstFrameMeta& m = *metas[i];
+                    double dt_ms = (prev_t > 0 && m.present_us > prev_t) ? (double(m.present_us - prev_t) * 1e-3) : 0.0;
+                    prev_t = m.present_us;
+                    fprintf(csv, "%u,%llu,%.3f,%llu,%d,%d,%.3f,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%.4f,%.4f,%.6f,%.6f,%u\n",
+                            i, (unsigned long long)m.present_us, dt_ms, (unsigned long long)m.fi_num,
+                            m.is_interp ? 1 : 0, m.has_da ? 1 : 0,
+                            double(m.gpu_age_us) * 1e-3, m.warp_deg, m.dyaw_deg, m.dpitch_deg,
+                            m.ref_mx, m.ref_my, m.cur_mx, m.cur_my,
+                            m.lead_yaw_deg, m.lead_pitch_deg, m.calib_x, m.calib_y, m.hud_mode);
+                }
+            }
+            if (csv) fclose(csv);
+
+            NSString* sheetPath = [outDir stringByAppendingPathComponent:@"contact_sheet.png"];
+            write_rgba8_png(sheet.data(), sheet_w, sheet_h, sheetPath);
+            fprintf(stderr, "[FrameWarp] Saved 16-frame 90 FPS burst (PRE|POST + contact_sheet.png + burst_metrics.csv) -> %s\n",
+                    [outDir UTF8String]);
+            s->burst_saved_us.store(now_us(), std::memory_order_relaxed);
+            s->burst_state.store(0, std::memory_order_release);
+        }
+    });
+}
+
+// Compute latest yaw/pitch radians from mouse delta since `ref_x, ref_y` (full sub-pixel double precision!),
+// subtracting any per-frame Phase 4 Draw Ahead lead already baked into the rendered frame.
+static void compute_delta_angles(HookState* s, double ref_x, double ref_y, uint64_t aim_time_us,
+                                 double baked_lead_yaw, double baked_lead_pitch,
+                                 float& out_dyaw, float& out_dpitch,
+                                 double* out_cur_x = nullptr, double* out_cur_y = nullptr)
+{
+    double cur_x = 0.0, cur_y = 0.0;
+    if (aim_time_us > 0) {
+        s->input->mouse_at_time_f(aim_time_us, cur_x, cur_y);
+    } else {
+        s->input->latest_mouse_f(cur_x, cur_y);
+    }
+    if (out_cur_x) *out_cur_x = cur_x;
+    if (out_cur_y) *out_cur_y = cur_y;
 
     double rpc_x = s->status.calib_rad_per_count_x;
     double rpc_y = s->status.calib_rad_per_count_y;
@@ -389,8 +551,8 @@ static void compute_delta_angles(HookState* s, int64_t ref_x, int64_t ref_y, uin
     }
 
     double scale = s->sens_scale.load(std::memory_order_relaxed);
-    double dx = double(cur_x - ref_x);
-    double dy = double(cur_y - ref_y);
+    double dx = cur_x - ref_x;
+    double dy = cur_y - ref_y;
 
     // Clamp max single-frame warp to +/- 18 deg during normal play (or +/- 65 deg when Freeze Frame is active)
     bool frozen = s->cfg && s->cfg->freeze_frame.load(std::memory_order_relaxed);
@@ -570,11 +732,11 @@ static void hook_fi_encode(id self, SEL _cmd, id cmdBufObj) {
                             int nx_active = 0, ny_active = 0;
                             for (const auto& cs : s->calib_hist) {
                                 if (cs.prev_fi_us <= lag) continue;
-                                int64_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-                                s->input->mouse_at_time(cs.prev_fi_us - lag, x0, y0);
-                                s->input->mouse_at_time(cs.fi_us      - lag, x1, y1);
-                                double dx = double(x1 - x0);
-                                double dy = double(y1 - y0);
+                                double x0 = 0.0, y0 = 0.0, x1 = 0.0, y1 = 0.0;
+                                s->input->mouse_at_time_f(cs.prev_fi_us - lag, x0, y0);
+                                s->input->mouse_at_time_f(cs.fi_us      - lag, x1, y1);
+                                double dx = x1 - x0;
+                                double dy = y1 - y0;
                                 if (std::fabs(dx) >= 2.0 && std::fabs(cs.dyaw) >= 0.0015) nx_active++;
                                 if (std::fabs(dy) >= 2.0 && std::fabs(cs.dpitch) >= 0.0015) ny_active++;
                                 s_xx += dx * dx;
@@ -697,8 +859,8 @@ static void hook_fi_encode(id self, SEL _cmd, id cmdBufObj) {
                 cur_da.handed_us > s->prev_handed.handed_us &&
                 (cur_da.handed_us - s->prev_handed.handed_us) < 80000ULL) {
                 q_interp.has_handed = true;
-                q_interp.handed_mx  = (s->prev_handed.read_mx + cur_da.read_mx) / 2;
-                q_interp.handed_my  = (s->prev_handed.read_my + cur_da.read_my) / 2;
+                q_interp.handed_mx  = 0.5 * (s->prev_handed.read_mx + cur_da.read_mx);
+                q_interp.handed_my  = 0.5 * (s->prev_handed.read_my + cur_da.read_my);
                 q_interp.handed_us  = (s->prev_handed.handed_us + cur_da.handed_us) / 2;
                 q_interp.lead_yaw   = 0.5 * (s->prev_handed.lead_yaw + cur_da.lead_yaw);
                 q_interp.lead_pitch = 0.5 * (s->prev_handed.lead_pitch + cur_da.lead_pitch);
@@ -1043,23 +1205,19 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         hud_mode = HudMode::SeparateStraight;
     }
 
-    // Look up the EXACT lag-aligned mouse counts Cyberpunk used to render THIS queued frame!
-    // Always prefer cross-correlated `cam_time_us` (directly locked to actual worldToViewMatrix to 1ms!)
-    // so NSEvent main-thread buffering offset between NSEvent drain and look_turn NEVER causes swipe bounce,
-    // while still subtracting exact Phase 4 Draw Ahead `lead_yaw/pitch` baked into this frame!
-    int64_t q_mx = 0, q_my = 0;
+    // Look up the EXACT lag-aligned mouse counts Cyberpunk used to render THIS queued frame (full sub-pixel double)!
+    // When Phase 4 Draw Ahead matched this frame, use the exact read_mx/my & lead_yaw/pitch baked into it!
+    double q_mx = 0.0, q_my = 0.0;
     double baked_lead_yaw = 0.0, baked_lead_pitch = 0.0;
     if (qframe.has_handed) {
-        baked_lead_yaw   = qframe.lead_yaw;
-        baked_lead_pitch = qframe.lead_pitch;
-    }
-    if (qframe.cam_time_us > 0) {
-        s->input->mouse_at_time(qframe.cam_time_us, q_mx, q_my);
-    } else if (qframe.has_handed) {
         q_mx = qframe.handed_mx;
         q_my = qframe.handed_my;
+        baked_lead_yaw   = qframe.lead_yaw;
+        baked_lead_pitch = qframe.lead_pitch;
+    } else if (qframe.cam_time_us > 0) {
+        s->input->mouse_at_time_f(qframe.cam_time_us, q_mx, q_my);
     } else {
-        s->input->latest_mouse(q_mx, q_my);
+        s->input->latest_mouse_f(q_mx, q_my);
     }
 
     // Handle Advanced -> Freeze Frame: snapshot ONE frame into s->frozen_color and warp ONLY that snapshot!
@@ -1092,31 +1250,43 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
 
     simd::float4x4 rendered_w2v = matrix_identity_float4x4;
     simd::float4x4 rendered_v2c = frozen ? s->frozen_v2c : qframe.v2c;
-    int64_t ref_mx = frozen ? s->frozen_mouse_x : q_mx;
-    int64_t ref_my = frozen ? s->frozen_mouse_y : q_my;
+    double ref_mx = frozen ? s->frozen_mouse_x : q_mx;
+    double ref_my = frozen ? s->frozen_mouse_y : q_my;
 
     uint64_t spacing_us = 0ULL;
     float zoom_deg      = s->cfg->zoom_out_deg.load(std::memory_order_relaxed);
-    // Temporal history from previous completed frame (fills uncovered screen edges with real 3D pixels!)
-    bool           has_prev = (!frozen && s->prev_back_valid && s->prev_back_tex &&
-                               s->prev_back_tex != stg_color &&
-                               s->prev_back_tex.width == w && s->prev_back_tex.height == h &&
-                               now > s->prev_back_us && (now - s->prev_back_us) < 120000ULL);
-    id<MTLTexture> prev_tex = has_prev ? s->prev_back_tex : nil;
-    int64_t        prev_mx  = s->prev_back_mx;
-    int64_t        prev_my  = s->prev_back_my;
-    double         prev_ly  = s->prev_back_ly;
-    double         prev_lp  = s->prev_back_lp;
-    simd::float4x4 prev_v2c = s->prev_back_v2c;
-
+    bool  has_prev      = false;
     CapturedFrame snap{};
     snap.depth          = qframe.depth;
     snap.hudless_color  = qframe.hudless_color;
-    snap.prev_color     = prev_tex;
+    snap.prev_color     = nil;
     snap.depth_reversed = qframe.depth_reversed;
     snap.near_plane     = qframe.near_plane;
     snap.captured_us    = qframe.cam_time_us ? qframe.cam_time_us : qframe.encoded_us;
     snap.frame_index    = qframe.frame_index;
+
+    // Optional per-frame burst metadata shared with LateLatchGate so burst_metrics.csv records exact GPU angles!
+    std::shared_ptr<BurstFrameMeta> bmeta;
+    int burst_slot = -1;
+    if (s->burst_state.load(std::memory_order_acquire) == 1) {
+        uint32_t idx = s->burst_captured.load(std::memory_order_relaxed);
+        if (idx < HookState::kBurstCount) {
+            burst_slot = int(idx);
+            bmeta = std::make_shared<BurstFrameMeta>();
+            bmeta->idx            = idx;
+            bmeta->present_us     = now;
+            bmeta->fi_num         = snap.frame_index;
+            bmeta->is_interp      = is_fg_interp;
+            bmeta->has_da         = qframe.has_handed;
+            bmeta->ref_mx         = ref_mx;
+            bmeta->ref_my         = ref_my;
+            bmeta->lead_yaw_deg   = baked_lead_yaw   * 57.29578;
+            bmeta->lead_pitch_deg = baked_lead_pitch * 57.29578;
+            bmeta->calib_x        = s->status.calib_rad_per_count_x;
+            bmeta->calib_y        = s->status.calib_rad_per_count_y;
+            bmeta->hud_mode       = static_cast<uint32_t>(hud_mode);
+        }
+    }
 
     // Use clean camera-origin pure-rotation math (P * inv(R) * inv(P)) — immune to -2604m world-space
     // float32 precision loss and immune to async prev/curr camera swap artifacts!
@@ -1124,8 +1294,7 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     bool     enc_is_interp = is_fg_interp;
     uint64_t enc_cap_us    = snap.captured_us;
     auto make_mats = [s, rendered_w2v, rendered_v2c, ref_mx, ref_my, spacing_us, zoom_deg,
-                      baked_lead_yaw, baked_lead_pitch, enc_frame_idx, enc_is_interp, enc_cap_us, now,
-                      has_prev, prev_mx, prev_my, prev_ly, prev_lp, prev_v2c]
+                      baked_lead_yaw, baked_lead_pitch, enc_frame_idx, enc_is_interp, enc_cap_us, now, bmeta]
                      (WarpMatricesGPU& out_m, uint64_t sample_us) -> bool {
         int delay_ms = s->cfg->input_delay_ms.load(std::memory_order_relaxed);
         uint64_t back_us = uint64_t(delay_ms) * 1000ULL + spacing_us;
@@ -1133,21 +1302,26 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         uint64_t aim_us  = (back_us > 0 && t_eff > back_us) ? (t_eff - back_us) : 0ULL;
 
         float dyaw = 0.0f, dpitch = 0.0f;
-        compute_delta_angles(s, ref_mx, ref_my, aim_us, baked_lead_yaw, baked_lead_pitch, dyaw, dpitch);
-
-        float p_dyaw = 0.0f, p_dpitch = 0.0f;
-        if (has_prev) {
-            compute_delta_angles(s, prev_mx, prev_my, aim_us, prev_ly, prev_lp, p_dyaw, p_dpitch);
-        }
+        double cur_mx = 0.0, cur_my = 0.0;
+        compute_delta_angles(s, ref_mx, ref_my, aim_us, baked_lead_yaw, baked_lead_pitch,
+                             dyaw, dpitch, &cur_mx, &cur_my);
 
         simd::float4x4 target_v2c = zoom_out_projection(rendered_v2c, zoom_deg);
-        build_pure_rotation_warp_matrices(out_m, dyaw, dpitch, target_v2c, rendered_v2c,
-                                          has_prev, p_dyaw, p_dpitch, has_prev ? &prev_v2c : nullptr);
+        build_pure_rotation_warp_matrices(out_m, dyaw, dpitch, target_v2c, rendered_v2c);
         (void)rendered_w2v;
 
         float deg = std::sqrt(dyaw * dyaw + dpitch * dpitch) * 57.29578f;
         if (s->telemetry) {
             s->telemetry->last_warp_deg.store(deg, std::memory_order_relaxed);
+        }
+        if (bmeta) {
+            bmeta->late_us    = t_eff;
+            bmeta->gpu_age_us = int64_t(t_eff - enc_cap_us);
+            bmeta->warp_deg   = deg;
+            bmeta->dyaw_deg   = dyaw * 57.29578f;
+            bmeta->dpitch_deg = dpitch * 57.29578f;
+            bmeta->cur_mx     = cur_mx;
+            bmeta->cur_my     = cur_my;
         }
         if (sample_us > 0 && s->diag_lines > 0 && s->diag_lines < 60 && deg > 0.25f) {
             std::lock_guard<std::mutex> lk(s->mtx);
@@ -1160,6 +1334,16 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
 
     WarpMatricesGPU init_mats{};
     make_mats(init_mats, 0ULL);
+
+    // Auto-arm 16-frame 90 FPS burst on first real camera pan when FRAMEWARP_SNAP_BURST=1 is set!
+    if (s->burst_auto_arm.load(std::memory_order_relaxed) &&
+        !s->burst_auto_done.load(std::memory_order_relaxed) &&
+        s->calib_samples_x >= 3 &&
+        s->telemetry && s->telemetry->last_warp_deg.load(std::memory_order_relaxed) >= 1.2f &&
+        s->burst_state.load(std::memory_order_relaxed) == 0) {
+        s->burst_auto_done.store(true, std::memory_order_relaxed);
+        trigger_frame_burst();
+    }
 
     // Arm Apple Silicon UMA Late-Latch Gate right before encoding the warp!
     id<MTLBuffer> mat_buf = s->late_latch.arm_and_encode(
@@ -1188,39 +1372,64 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
             char osd_buf[96];
             const char* hud_tag = (hud_mode == HudMode::None) ? "OFF"
                                 : ((hud_mode == HudMode::SeparateUiMask) ? "UI" : "EXACT");
+            const char* rec_tag = "";
+            if (burst_slot >= 0) {
+                rec_tag = " | REC";
+            } else {
+                uint64_t su = s->burst_saved_us.load(std::memory_order_relaxed);
+                if (su > 0 && now > su && (now - su) < 2500000ULL) rec_tag = " | SNAP:OK";
+            }
             snprintf(osd_buf, sizeof(osd_buf),
-                     "WARP:ON | BASE:%.0f SHOWN:%.0f FPS | GPU:%.1fMS LAT:%.0f->%.1fMS | DA:%s HUD:%s",
+                     "WARP:ON | BASE:%.0f SHOWN:%.0f FPS | GPU:%.1fMS LAT:%.0f->%.1fMS | DA:%s HUD:%s%s",
                      s->telemetry->base_fps.load(std::memory_order_relaxed),
                      s->telemetry->shown_fps.load(std::memory_order_relaxed),
                      s->telemetry->gpu_warp_ms.load(std::memory_order_relaxed),
                      s->telemetry->game_latency_ms.load(std::memory_order_relaxed),
                      s->telemetry->warp_latency_ms.load(std::memory_order_relaxed),
                      (s->cp_hooks && s->cp_hooks->camera_hooked()) ? "ON" : "OFF",
-                     hud_tag);
+                     hud_tag, rec_tag);
             s->warp_engine.encode_osd(cmdBuf, backbuf, osd_buf);
+        }
+
+        // Zero-stutter 90 FPS GPU Side-by-Side (PRE-WARP | POST-WARP) burst capture!
+        if (burst_slot >= 0 && (backbuf.usage & MTLTextureUsageShaderRead) != 0) {
+            if (!s->burst_tex[0]) {
+                MTLTextureDescriptor* sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                              width:HookState::kBurstW
+                                                                                             height:HookState::kBurstH
+                                                                                          mipmapped:NO];
+                sd.usage = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
+                sd.storageMode = MTLStorageModeShared;
+                for (uint32_t bi = 0; bi < HookState::kBurstCount; ++bi) {
+                    s->burst_tex[bi] = [s->device newTextureWithDescriptor:sd];
+                    s->burst_tex[bi].label = [NSString stringWithFormat:@"FrameWarp.Burst.%u", bi];
+                }
+            }
+            bool is_hdr = (backbuf.pixelFormat == MTLPixelFormatRGBA16Float ||
+                           backbuf.pixelFormat == MTLPixelFormatRGB10A2Unorm ||
+                           backbuf.pixelFormat == MTLPixelFormatBGR10A2Unorm);
+            s->burst_meta[burst_slot] = bmeta;
+            s->warp_engine.encode_snap_sidebyside(cmdBuf, stg_color, backbuf, s->burst_tex[burst_slot], is_hdr);
+            uint32_t next_idx = uint32_t(burst_slot) + 1;
+            s->burst_captured.store(next_idx, std::memory_order_release);
+            if (next_idx >= HookState::kBurstCount) {
+                s->burst_state.store(2, std::memory_order_release);
+                [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> /*cb*/) {
+                    save_burst_async(s);
+                }];
+            }
         }
         if (s->diag_lines < 60) {
             diag_log(s, "PRESENT(%s arg=%.4f) t=%llu us | fi#=%llu p_since_fi=%u fg_interp=%d | "
-                        "backbuf=%p hudless=%p hud_mode=%u vm=%.2f | warp_deg=%.3f | ref_mx=%lld cur_age=%lldus",
+                        "backbuf=%p hudless=%p hud_mode=%u vm=%.2f | warp_deg=%.3f | ref_mx=%.2f cur_age=%lldus",
                      present_sel, present_arg, (unsigned long long)now,
                      (unsigned long long)snap.frame_index, s->presents_since_fi, is_fg_interp ? 1 : 0,
                      (__bridge void*)backbuf, (__bridge void*)snap.hudless_color,
                      (unsigned)hud_mode, req.viewmodel_metres,
                      s->telemetry->last_warp_deg.load(std::memory_order_relaxed),
-                     (long long)ref_mx, (long long)(now - snap.captured_us));
+                     ref_mx, (long long)(now - snap.captured_us));
         }
         s->telemetry->frames_warped.fetch_add(1, std::memory_order_relaxed);
-        // Save this real frame's staging color as temporal history for the NEXT frame's uncovered edge inpainting!
-        if (!frozen && !is_fg_interp) {
-            s->prev_back_tex   = stg_color;
-            s->prev_back_mx    = ref_mx;
-            s->prev_back_my    = ref_my;
-            s->prev_back_ly    = baked_lead_yaw;
-            s->prev_back_lp    = baked_lead_pitch;
-            s->prev_back_v2c   = rendered_v2c;
-            s->prev_back_us    = now;
-            s->prev_back_valid = true;
-        }
         uint64_t cap_us    = snap.captured_us;
         uint64_t handed_us = qframe.has_handed ? qframe.handed_us : 0ULL;
         [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
@@ -1423,13 +1632,10 @@ static id hook_next_drawable(id self, SEL _cmd) {
     if (ml.framebufferOnly) {
         ml.framebufferOnly = NO;
     }
-    // Swapchain drawable pacing:
-    // - When MetalFX 2x Frame Interpolation is active, keep 3 drawables so [interp, real] pairs pace at an
-    //   even 11ms/11ms instead of 2ms/21ms double-buffer judder! (Zero aim latency cost thanks to LateLatch!)
-    // - When Frame Interpolation is OFF, cap to 2 drawables for ~15-20ms lower native queue latency.
+    // Reflex-1 style low-latency swapchain: cap drawable queue from 3 -> 2 (~18ms lower queue lag at 4K
+    // and halves uncovered warp border width!).
     if (g_state && g_state->cfg) {
-        bool fg_active = g_state->status.metalfx_interpolator_seen;
-        NSUInteger want = (!fg_active && g_state->cfg->low_latency_queue.load(std::memory_order_relaxed)) ? 2 : 3;
+        NSUInteger want = g_state->cfg->low_latency_queue.load(std::memory_order_relaxed) ? 2 : 3;
         if (ml.maximumDrawableCount != want) {
             @try {
                 ml.maximumDrawableCount = want;
@@ -1466,6 +1672,9 @@ void install_metal_hooks(Config* cfg, Telemetry* telemetry, RawInputCapture* inp
     g_state->telemetry = telemetry;
     g_state->input     = input;
     g_state->cp_hooks  = cp_hooks;
+    if (const char* sb = getenv("FRAMEWARP_SNAP_BURST"); sb && atoi(sb) != 0) {
+        g_state->burst_auto_arm.store(true, std::memory_order_relaxed);
+    }
 
     swizzle_once(objc_getClass("MTLFXFrameInterpolatorDescriptor"),
                  @selector(newFrameInterpolatorWithDevice:), (IMP)hook_fi1, (IMP*)&g_orig_fi1, "FI1");
@@ -1518,6 +1727,15 @@ double get_manual_sensitivity_scale() {
 bool is_cursor_hidden() {
     return g_cursor_hook_seen.load(std::memory_order_relaxed) &&
            g_cursor_hidden.load(std::memory_order_relaxed);
+}
+
+void trigger_frame_burst() {
+    if (!g_state) return;
+    int expected = 0;
+    if (g_state->burst_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+        g_state->burst_captured.store(0, std::memory_order_release);
+        fprintf(stderr, "[FrameWarp] Armed 16-frame 90 FPS GPU burst capture...\n");
+    }
 }
 
 } // namespace fw

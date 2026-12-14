@@ -244,11 +244,13 @@ void RawInputCapture::inject_mouse_delta(int32_t dx, int32_t dy, uint64_t timest
 
     uint64_t next_seq = prev_seq + 1;
     MouseReport& dst  = ring_[next_seq % kRingSize];
-    dst.dx    = dx;
-    dst.dy    = dy;
-    dst.sum_x = prev.sum_x + dx;
-    dst.sum_y = prev.sum_y + dy;
-    dst.us    = timestamp_us ? timestamp_us : now_us();
+    dst.dx     = dx;
+    dst.dy     = dy;
+    dst.sum_x  = prev.sum_x + dx;
+    dst.sum_y  = prev.sum_y + dy;
+    dst.sum_xf = double(dst.sum_x);
+    dst.sum_yf = double(dst.sum_y);
+    dst.us     = timestamp_us ? timestamp_us : now_us();
 
     count_.store(next_seq, std::memory_order_release);
 }
@@ -264,15 +266,17 @@ void RawInputCapture::inject_accel_delta(double dx, double dy, uint64_t timestam
     const MouseReport& prev = accel_ring_[prev_seq % kRingSize];
     int32_t idx = int32_t(sx - prev.sum_x);
     int32_t idy = int32_t(sy - prev.sum_y);
-    if (idx == 0 && idy == 0) return;
 
+    // Record EVERY non-zero sub-pixel delta so sum_xf/sum_yf stays 100% continuous (no 0.13-deg stair-stepping!).
     uint64_t next_seq = prev_seq + 1;
     MouseReport& dst  = accel_ring_[next_seq % kRingSize];
-    dst.dx    = idx;
-    dst.dy    = idy;
-    dst.sum_x = sx;
-    dst.sum_y = sy;
-    dst.us    = timestamp_us ? timestamp_us : now_us();
+    dst.dx     = idx;
+    dst.dy     = idy;
+    dst.sum_x  = sx;
+    dst.sum_y  = sy;
+    dst.sum_xf = accel_accum_x_;
+    dst.sum_yf = accel_accum_y_;
+    dst.us     = timestamp_us ? timestamp_us : now_us();
 
     accel_count_.store(next_seq, std::memory_order_release);
 }
@@ -299,6 +303,17 @@ uint64_t RawInputCapture::latest_mouse(int64_t& sum_x, int64_t& sum_y, uint64_t*
     return seq;
 }
 
+uint64_t RawInputCapture::latest_mouse_f(double& sum_x, double& sum_y, uint64_t* out_us) const {
+    bool use_acc = using_accel_stream();
+    const MouseReport* rb = use_acc ? accel_ring_ : ring_;
+    uint64_t seq = (use_acc ? accel_count_ : count_).load(std::memory_order_acquire);
+    const MouseReport& r = rb[seq % kRingSize];
+    sum_x = r.sum_xf;
+    sum_y = r.sum_yf;
+    if (out_us) *out_us = r.us;
+    return seq;
+}
+
 bool RawInputCapture::mouse_at_seq(uint64_t seq, int64_t& sum_x, int64_t& sum_y, uint64_t* out_us) const {
     bool use_acc = using_accel_stream();
     const MouseReport* rb = use_acc ? accel_ring_ : ring_;
@@ -313,26 +328,45 @@ bool RawInputCapture::mouse_at_seq(uint64_t seq, int64_t& sum_x, int64_t& sum_y,
 }
 
 uint64_t RawInputCapture::mouse_at_time(uint64_t target_us, int64_t& sum_x, int64_t& sum_y) const {
+    double fx = 0.0, fy = 0.0;
+    uint64_t seq = mouse_at_time_f(target_us, fx, fy);
+    sum_x = llround(fx);
+    sum_y = llround(fy);
+    return seq;
+}
+
+uint64_t RawInputCapture::mouse_at_time_f(uint64_t target_us, double& sum_x, double& sum_y) const {
     bool use_acc = using_accel_stream();
     const MouseReport* rb = use_acc ? accel_ring_ : ring_;
     uint64_t newest = (use_acc ? accel_count_ : count_).load(std::memory_order_acquire);
     if (newest == 0) {
-        sum_x = 0;
-        sum_y = 0;
+        sum_x = 0.0;
+        sum_y = 0.0;
         return 0;
     }
     uint64_t oldest = (newest > kRingSize - 2) ? (newest - (kRingSize - 2)) : 1;
     for (uint64_t s = newest; s >= oldest; --s) {
         const MouseReport& r = rb[s % kRingSize];
         if (r.us <= target_us || s == oldest) {
-            sum_x = r.sum_x;
-            sum_y = r.sum_y;
+            // Linearly interpolate between bracketing HID packets when inside an active motion span (< 25 ms gap).
+            // Eliminates poll-interval staircase jitter during smooth camera pans!
+            if (s < newest && r.us < target_us) {
+                const MouseReport& nxt = rb[(s + 1) % kRingSize];
+                if (nxt.us > r.us && (nxt.us - r.us) <= 25000ULL && target_us < nxt.us) {
+                    double t = double(target_us - r.us) / double(nxt.us - r.us);
+                    sum_x = r.sum_xf + (nxt.sum_xf - r.sum_xf) * t;
+                    sum_y = r.sum_yf + (nxt.sum_yf - r.sum_yf) * t;
+                    return s;
+                }
+            }
+            sum_x = r.sum_xf;
+            sum_y = r.sum_yf;
             return s;
         }
     }
     const MouseReport& r = rb[newest % kRingSize];
-    sum_x = r.sum_x;
-    sum_y = r.sum_y;
+    sum_x = r.sum_xf;
+    sum_y = r.sum_yf;
     return newest;
 }
 
@@ -368,8 +402,8 @@ void RawInputCapture::mouse_velocity(double& vx, double& vy, uint64_t window_us)
     double dt_sec = static_cast<double>(last.us - base.us) * 1e-6;
     if (dt_sec < 1e-4) return;
 
-    vx = (static_cast<double>(last.sum_x - base.sum_x) / dt_sec) * decay;
-    vy = (static_cast<double>(last.sum_y - base.sum_y) / dt_sec) * decay;
+    vx = ((last.sum_xf - base.sum_xf) / dt_sec) * decay;
+    vy = ((last.sum_yf - base.sum_yf) / dt_sec) * decay;
 }
 
 void RawInputCapture::mark_game_consumed(uint64_t seq) {

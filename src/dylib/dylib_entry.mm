@@ -233,7 +233,9 @@ static CyberpunkARM64Hooks* g_cp_hooks  = nullptr;
             bool combo = ev.ctrl && ev.opt;
             uint32_t u = ev.hid_usage;
             bool handled = (u == kHIDUsage_KeyboardF10 || u == kHIDUsage_KeyboardF9 ||
+                            u == kHIDUsage_KeyboardF8 ||
                             (combo && (u == kHIDUsage_KeyboardW || u == kHIDUsage_KeyboardM ||
+                                       u == kHIDUsage_KeyboardS ||
                                        u == kHIDUsage_KeyboardE || u == kHIDUsage_KeyboardF ||
                                        u == kHIDUsage_KeyboardB || u == kHIDUsage_KeyboardH ||
                                        u == kHIDUsage_KeyboardOpenBracket ||
@@ -252,6 +254,10 @@ static CyberpunkARM64Hooks* g_cp_hooks  = nullptr;
                     fprintf(stderr, "[FrameWarp] Hotkey: Frame Warp -> %s\n", v ? "ON" : "OFF");
                 } else if (u == kHIDUsage_KeyboardF9 || (combo && u == kHIDUsage_KeyboardM)) {
                     [s setMenuVisible:(s.menuWindow == nil)];
+                } else if (u == kHIDUsage_KeyboardF8 || (combo && u == kHIDUsage_KeyboardS)) {
+                    trigger_frame_burst();
+                    NSBeep();
+                    fprintf(stderr, "[FrameWarp] Hotkey: Triggered 16-frame 90 FPS GPU burst snapshot!\n");
                 } else if (combo && u == kHIDUsage_KeyboardE) {
                     int cur = g_cfg->extra_fps.load();
                     int nxt = (cur == 0) ? 120 : (cur == 120) ? 240 : 0;

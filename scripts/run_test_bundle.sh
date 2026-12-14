@@ -51,6 +51,7 @@ case "$1" in
         export FRAMEWARP_MATCH_ACCEL=1
         export FRAMEWARP_INPUT_DELAY=0
         export FRAMEWARP_EDGE_BLUR=0.0
+        export FRAMEWARP_SNAP_BURST="${FRAMEWARP_SNAP_BURST:-1}"
         export FRAMEWARP_DISABLE_PHASE4=1
         exec "$ROOT_DIR/scripts/launch_cp2077.sh"
         ;;
@@ -63,6 +64,7 @@ case "$1" in
         export FRAMEWARP_MATCH_ACCEL=1
         export FRAMEWARP_INPUT_DELAY=15
         export FRAMEWARP_EDGE_BLUR=0.0
+        export FRAMEWARP_SNAP_BURST="${FRAMEWARP_SNAP_BURST:-1}"
         export FRAMEWARP_DISABLE_PHASE4=1
         exec "$ROOT_DIR/scripts/launch_cp2077.sh"
         ;;
@@ -101,6 +103,7 @@ case "$1" in
         export FRAMEWARP_INPUT_DELAY=0
         export FRAMEWARP_AHEAD=0.40
         export FRAMEWARP_EDGE_BLUR=0.0
+        export FRAMEWARP_SNAP_BURST="${FRAMEWARP_SNAP_BURST:-1}"
         unset FRAMEWARP_DISABLE_PHASE4 || true
         exec "$ROOT_DIR/scripts/launch_cp2077.sh"
         ;;

@@ -37,8 +37,8 @@ struct LookTelemetry {
 struct DrawAheadState {
     double   lead_yaw   = 0.0;
     double   lead_pitch = 0.0;
-    int64_t  read_mx    = 0;
-    int64_t  read_my    = 0;
+    double   read_mx    = 0.0;
+    double   read_my    = 0.0;
     uint64_t handed_us  = 0;
     bool     valid      = false;
     views::Pose pose{};

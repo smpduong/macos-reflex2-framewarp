@@ -34,8 +34,8 @@ struct ExtraFrameSnapshot {
     bool             has_prev       = false;
     uint64_t         epoch          = 0;
     uint64_t         captured_us    = 0;
-    int64_t          ref_mx         = 0;
-    int64_t          ref_my         = 0;
+    double           ref_mx         = 0.0;
+    double           ref_my         = 0.0;
     double           lead_yaw       = 0.0;
     double           lead_pitch     = 0.0;
 };

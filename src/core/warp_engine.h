@@ -60,6 +60,13 @@ public:
 
     // Draws a crisp zero-window GPU telemetry strip directly onto `target` (0.01ms, zero NSWindow!).
     void encode_osd(id<MTLCommandBuffer> cmdBuf, id<MTLTexture> target, const char* ascii_text);
+
+    // Captures a lightweight side-by-side (PRE-WARP | POST-WARP) SDR-tonemapped diagnostic snapshot (~0.08ms!).
+    void encode_snap_sidebyside(id<MTLCommandBuffer> cmdBuf,
+                                id<MTLTexture> pre_tex,
+                                id<MTLTexture> post_tex,
+                                id<MTLTexture> out_rgba8,
+                                bool is_hdr);
 #endif
 
     bool ready() const { return ready_; }

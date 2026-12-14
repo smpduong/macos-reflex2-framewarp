@@ -38,6 +38,7 @@ struct MetalWarpEngine::Impl {
     id<MTLComputePipelineState> pso_cover   = nil;
     id<MTLComputePipelineState> pso_comp    = nil;
     id<MTLComputePipelineState> pso_osd     = nil;
+    id<MTLComputePipelineState> pso_snap    = nil;
 
     // 4-slot ring buffer of internal working resources so up to 4 concurrent in-flight
     // GPU command buffers (e.g. triple-buffered 4K / 2x MetalFX FG) NEVER overwrite each other!
@@ -185,7 +186,8 @@ bool MetalWarpEngine::init(id<MTLDevice> device) {
         !make_pso("fw_edge_and_hole_refine", impl_->pso_refine) ||
         !make_pso("fw_hud_cover",            impl_->pso_cover) ||
         !make_pso("fw_composite_final",      impl_->pso_comp) ||
-        !make_pso("fw_draw_osd",             impl_->pso_osd)) {
+        !make_pso("fw_draw_osd",             impl_->pso_osd) ||
+        !make_pso("fw_snap_sidebyside",      impl_->pso_snap)) {
         return false;
     }
 
@@ -204,6 +206,7 @@ void MetalWarpEngine::shutdown() {
     impl_->pso_cover = nil;
     impl_->pso_comp = nil;
     impl_->pso_osd = nil;
+    impl_->pso_snap = nil;
     impl_->lib = nil;
     for (uint32_t i = 0; i < Impl::kRingSlots; ++i) {
         impl_->warp_field[i] = nil;
@@ -433,6 +436,32 @@ void MetalWarpEngine::encode_osd(id<MTLCommandBuffer> cmdBuf, id<MTLTexture> tar
     [enc setTexture:target atIndex:0];
     [enc setBytes:&osd length:sizeof(osd) atIndex:0];
     dispatch_2d(enc, box_w, box_h);
+    [enc endEncoding];
+}
+
+void MetalWarpEngine::encode_snap_sidebyside(id<MTLCommandBuffer> cmdBuf,
+                                             id<MTLTexture> pre_tex,
+                                             id<MTLTexture> post_tex,
+                                             id<MTLTexture> out_rgba8,
+                                             bool is_hdr) {
+    if (!ready_ || !impl_->pso_snap || !cmdBuf || !pre_tex || !post_tex || !out_rgba8) return;
+    struct alignas(16) SnapParamsGPU {
+        uint32_t out_size[2];
+        uint32_t is_hdr;
+        uint32_t _pad;
+    } sp{};
+    sp.out_size[0] = uint32_t(out_rgba8.width);
+    sp.out_size[1] = uint32_t(out_rgba8.height);
+    sp.is_hdr      = is_hdr ? 1u : 0u;
+
+    id<MTLComputeCommandEncoder> enc = [cmdBuf computeCommandEncoder];
+    enc.label = @"FrameWarp.SnapBurst";
+    [enc setComputePipelineState:impl_->pso_snap];
+    [enc setTexture:pre_tex atIndex:0];
+    [enc setTexture:post_tex atIndex:1];
+    [enc setTexture:out_rgba8 atIndex:2];
+    [enc setBytes:&sp length:sizeof(sp) atIndex:0];
+    dispatch_2d(enc, sp.out_size[0], sp.out_size[1]);
     [enc endEncoding];
 }
 

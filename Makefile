@@ -9,7 +9,8 @@ INCLUDES  := -Isrc -I$(BUILD)
 
 COMMON_FRAMEWORKS := -framework Foundation -framework Metal -framework MetalFX \
                      -framework QuartzCore -framework Cocoa -framework IOKit \
-                     -framework GameController -framework CoreGraphics -framework CoreVideo
+                     -framework GameController -framework CoreGraphics -framework CoreVideo \
+                     -framework ImageIO
 
 SHADERS := shaders/framewarp.metal shaders/lab_scene.metal
 EMBED_HDR := $(BUILD)/embedded_shaders.h

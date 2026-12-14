@@ -189,8 +189,8 @@ struct HandedEntry {
     double   own_q[4]   = {0, 0, 0, 1};
     double   lead_yaw   = 0.0;
     double   lead_pitch = 0.0;
-    int64_t  read_mx    = 0;
-    int64_t  read_my    = 0;
+    double   read_mx    = 0.0;
+    double   read_my    = 0.0;
     uint64_t handed_us  = 0;
     bool     valid      = false;
 };
@@ -219,8 +219,8 @@ struct CyberpunkARM64Hooks::Impl {
     HandedEntry        handed[kHandedSlots]{};
     uint64_t           handed_count = 0;
 
-    int64_t            last_look_mx  = 0;
-    int64_t            last_look_my  = 0;
+    double             last_look_mx  = 0.0;
+    double             last_look_my  = 0.0;
     bool               has_look_read = false;
     uint32_t           looks_since_cam = 0;
     double             smooth_vx     = 0.0;
@@ -271,8 +271,8 @@ static RedEulerAngles detour_look_turn(void* self, float* step, float* zoom, voi
         }
     }
 
-    int64_t cur_x = 0, cur_y = 0;
-    uint64_t seq = impl->input->latest_mouse(cur_x, cur_y);
+    double cur_x = 0.0, cur_y = 0.0;
+    uint64_t seq = impl->input->latest_mouse_f(cur_x, cur_y);
     impl->input->mark_game_consumed(seq);
 
     constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
@@ -338,14 +338,14 @@ static void* detour_set_frame_camera(void* frame, void* camera) {
     int delay_ms = std::clamp(impl->cfg->input_delay_ms.load(std::memory_order_relaxed), 0, 50);
     uint64_t now = now_us();
 
-    int64_t cur_mx = 0, cur_my = 0;
-    impl->input->latest_mouse(cur_mx, cur_my);
+    double cur_mx = 0.0, cur_my = 0.0;
+    impl->input->latest_mouse_f(cur_mx, cur_my);
 
     double vx = 0.0, vy = 0.0;
     impl->input->mouse_velocity(vx, vy, 10000);
 
     double lead_yaw = 0.0, lead_pitch = 0.0;
-    int64_t read_mx = cur_mx, read_my = cur_my;
+    double read_mx = cur_mx, read_my = cur_my;
 
     {
         std::lock_guard<std::mutex> lk(impl->mtx);

@@ -36,4 +36,9 @@ double get_manual_sensitivity_scale();
 // Returns true if the game currently has the cursor hidden (active 3D gameplay vs pause/menu).
 bool is_cursor_hidden();
 
+// Triggers an asynchronous 16-frame 90 FPS GPU side-by-side (PRE-WARP | POST-WARP) burst capture
+// into test_results/snaps/<timestamp>/ (zero stutter: GPU downsamples into shared UMA ring,
+// background thread encodes PNGs + burst_metrics.csv).
+void trigger_frame_burst();
+
 } // namespace fw

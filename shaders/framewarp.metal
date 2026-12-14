@@ -694,3 +694,69 @@ kernel void fw_draw_osd(
     }
     target.write(float4(col, 1.0f), px);
 }
+
+// ============================================================================
+// Pass 8: Zero-Stutter 90 FPS Diagnostic Burst Snapshot (PRE-WARP | POST-WARP)
+//         Downsamples into 1280x400 RGBA8 shared texture with HDR10 PQ -> sRGB tone-map!
+// ============================================================================
+inline float3 pq_to_linear_nits(float3 pq) {
+    float3 p = clamp(pq, 0.0f, 1.0f);
+    constexpr float m1 = 0.1593017578125f;
+    constexpr float m2 = 78.84375f;
+    constexpr float c1 = 0.8359375f;
+    constexpr float c2 = 18.8515625f;
+    constexpr float c3 = 18.6875f;
+    float3 pm = pow(p, float3(1.0f / m2));
+    float3 num = max(pm - c1, 0.0f);
+    float3 den = max(c2 - c3 * pm, 1e-6f);
+    return pow(num / den, float3(1.0f / m1)) * 10000.0f;
+}
+
+inline float3 rec2020_to_rec709(float3 c) {
+    return float3(
+         1.6604910f * c.r - 0.5876411f * c.g - 0.0728499f * c.b,
+        -0.1245505f * c.r + 1.1328999f * c.g - 0.0083494f * c.b,
+        -0.0181508f * c.r - 0.1005789f * c.g + 1.1187297f * c.b);
+}
+
+inline float3 tonemap_hdr10_to_srgb(float3 pq_rgb) {
+    float3 nits2020 = pq_to_linear_nits(pq_rgb);
+    float3 lin709   = max(rec2020_to_rec709(nits2020) / 220.0f, 0.0f);
+    // Filmic Reinhard roll-off so highlights don't blow out and shadows remain legible
+    float3 mapped   = (lin709 * (1.0f + lin709 * 0.25f)) / (1.0f + lin709);
+    return pow(clamp(mapped, 0.0f, 1.0f), float3(1.0f / 2.2f));
+}
+
+struct SnapParams {
+    uint2 out_size;
+    uint  is_hdr;
+    uint  _pad;
+};
+
+kernel void fw_snap_sidebyside(
+    texture2d<float, access::sample> pre_tex  [[texture(0)]],
+    texture2d<float, access::sample> post_tex [[texture(1)]],
+    texture2d<float, access::write>  out_tex  [[texture(2)]],
+    constant SnapParams&             sp       [[buffer(0)]],
+    uint2                            gid      [[thread_position_in_grid]])
+{
+    if (gid.x >= sp.out_size.x || gid.y >= sp.out_size.y) return;
+    uint half_w = sp.out_size.x / 2u;
+    if (gid.x == half_w - 1u || gid.x == half_w) {
+        out_tex.write(float4(0.10f, 0.90f, 0.95f, 1.0f), gid);
+        return;
+    }
+
+    constexpr sampler lin(coord::normalized, address::clamp_to_edge, filter::linear);
+    bool is_right = (gid.x >= half_w);
+    float2 uv = float2((float(is_right ? (gid.x - half_w) : gid.x) + 0.5f) / float(half_w),
+                       (float(gid.y) + 0.5f) / float(sp.out_size.y));
+
+    float3 rgb = is_right ? post_tex.sample(lin, uv).rgb : pre_tex.sample(lin, uv).rgb;
+    if (sp.is_hdr != 0u) {
+        rgb = tonemap_hdr10_to_srgb(rgb);
+    } else {
+        rgb = clamp(rgb, 0.0f, 1.0f);
+    }
+    out_tex.write(float4(rgb, 1.0f), gid);
+}

@@ -463,32 +463,39 @@ kernel void fw_hud_cover(
     if (params.hud_mode == 4u) {
         // Exact Separate UI Mask mode (Cyberpunk 3456x2160 RGBA8Unorm_sRGB UI render target!):
         // - 100.00% of 3D world pixels have ui == (0,0,0,0) -> ZERO world ghosting, ZERO HDR exposure drift!
-        // - 5% HUD pixels have ui.a > 0 or ui.rgb > 0 -> cleanly inpainted from nearby non-HUD backbuf pixels
-        //   so HUD never smears/drags behind crosshair/minimap, then pinned at exact HDR10 PQ brightness!
-        float4 ui = scene_tex.read(gid);
-        float  a  = saturate(max(ui.a, max(ui.r, max(ui.g, ui.b))));
-        if (a <= 0.004f) {
+        // - 2px dilation catches anti-aliased HUD text fringes; 7-step spiral up to 280px cleanly erases even
+        //   the 350x350 minimap & objective boxes from the warp source so ZERO HUD pixels can ghost/slide!
+        int w = int(params.size.x);
+        int h = int(params.size.y);
+        auto ui_alpha_at = [&](int2 p) -> float {
+            float4 u = scene_tex.read(uint2(clamp(p, int2(0), int2(w - 1, h - 1))));
+            return saturate(max(u.a, max(u.r, max(u.g, u.b))));
+        };
+        int2 ig = int2(gid);
+        float a = ui_alpha_at(ig);
+        // 2px dilation for erasing anti-aliased HUD halo from the warp source
+        float a_dil = max(a, max(
+            max(ui_alpha_at(ig + int2( 2, 0)), ui_alpha_at(ig + int2(-2, 0))),
+            max(ui_alpha_at(ig + int2( 0, 2)), ui_alpha_at(ig + int2( 0,-2)))));
+        if (a_dil <= 0.004f) {
             cover_tex.write(float4(sb, 0.0f), gid);
             return;
         }
-        int w = int(params.size.x);
-        int h = int(params.size.y);
         float3 fill_sum = float3(0.0f);
         float  fill_w   = 0.0f;
-        const int radii[5] = {3, 6, 12, 22, 36};
-        for (int ri = 0; ri < 5 && fill_w < 2.0f; ++ri) {
+        const int radii[7] = {4, 10, 24, 56, 112, 192, 280};
+        for (int ri = 0; ri < 7 && fill_w < 1.5f; ++ri) {
             int rad = radii[ri];
             for (int d = 0; d < 8; ++d) {
-                int2 q = clamp(int2(gid) + kSearchDirs[d] * rad, int2(0), int2(w - 1, h - 1));
-                float4 qui = scene_tex.read(uint2(q));
-                float  qa  = saturate(max(qui.a, max(qui.r, max(qui.g, qui.b))));
-                if (qa <= 0.02f) {
+                int2 q = clamp(ig + kSearchDirs[d] * rad, int2(0), int2(w - 1, h - 1));
+                if (ui_alpha_at(q) <= 0.008f) {
                     fill_sum += max(shown_tex.read(uint2(q)).rgb, 0.0f);
                     fill_w   += 1.0f;
                 }
             }
         }
         float3 cleaned = (fill_w > 0.5f) ? (fill_sum / fill_w) : sb;
+        // Store dilated alpha in .a only where true UI exists (keeps pin crisp while erasing 2px halo!)
         cover_tex.write(float4(cleaned, a), gid);
         return;
     }
@@ -572,9 +579,11 @@ kernel void fw_composite_final(
         }
     } else if (params.hud_mode == 4u) {
         // Exact Separate UI Mask mode: pin exact HDR10 PQ backbuf HUD using exact UI render-target mask!
+        // Crisp smoothstep(0.015, 0.20) pins both text and semi-transparent HUD boxes without inner double-ghosting!
         float3 with_hud = ui_or_backbuf.read(gid).rgb;
         float  cover    = cover_tex.read(gid).a;
-        rgb = mix(rgb, with_hud, cover);
+        float  pin      = smoothstep(0.015f, 0.20f, cover);
+        rgb = mix(rgb, with_hud, pin);
     }
 
     final_tex.write(float4(rgb, 1.0f), gid);

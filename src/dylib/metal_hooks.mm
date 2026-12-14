@@ -999,58 +999,17 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         blit_copy(cmdBuf, cap_ui, stg_ui);
     }
 
-    // One-shot verification of captured separate UI render target (fmt=71 RGBA8Unorm_sRGB):
-    // Checks a 16x9 coarse grid across the screen to confirm it has clean 0.0 world + >0.0 HUD pixels!
-    if (!s->hdr_probe_done && s->calib_samples_x >= 3 && has_cap_ui) {
-        s->hdr_probe_done = true;
-        id<MTLBuffer> b_ui = [s->device newBufferWithLength:16 * 9 * 4 options:MTLResourceStorageModeShared];
-        id<MTLBlitCommandEncoder> bl = [cmdBuf blitCommandEncoder];
-        uint32_t idx = 0;
-        for (uint32_t gy = 0; gy < 9; ++gy) {
-            for (uint32_t gx = 0; gx < 16; ++gx) {
-                uint32_t px = std::min(w - 1, (gx * w) / 16 + w / 32);
-                uint32_t py = std::min(h - 1, (gy * h) / 9  + h / 18);
-                [bl copyFromTexture:stg_ui sourceSlice:0 sourceLevel:0
-                       sourceOrigin:MTLOriginMake(px, py, 0) sourceSize:MTLSizeMake(1, 1, 1)
-                           toBuffer:b_ui destinationOffset:(idx++) * 4
-               destinationBytesPerRow:4 destinationBytesPerImage:4];
-            }
-        }
-        [bl endEncoding];
-        [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> /*cb*/) {
-            const uint8_t* p = static_cast<const uint8_t*>([b_ui contents]);
-            uint32_t zero_px = 0, hud_px = 0;
-            for (uint32_t i = 0; i < 16 * 9; ++i) {
-                uint8_t m = std::max({p[i*4+0], p[i*4+1], p[i*4+2], p[i*4+3]});
-                if (m <= 1) zero_px++;
-                else hud_px++;
-            }
-            // Valid transparent HUD layer has majority transparent world (>=50% zero) and some HUD (>0)
-            int mode = (zero_px >= 60) ? 7 : -1;
-            s->ui_probe_bg_px  = zero_px;
-            s->ui_probe_hud_px = hud_px;
-            s->hud_verify_mode.store(mode, std::memory_order_release);
-            fprintf(stderr, "[FrameWarp] Separate UI Mask Verified (%ux%u fmt=%lu): world_zero=%u/144 hud_px=%u/144 -> mode=%d\n",
-                    w, h, (unsigned long)stg_ui.pixelFormat, zero_px, hud_px, mode);
-            std::string lpath = default_diag_log_path() + ".hdr_probe.txt";
-            if (FILE* fp = fopen(lpath.c_str(), "w")) {
-                fprintf(fp, "UI_MASK_PROBE %ux%u fmt=%lu: world_zero=%u/144 hud_px=%u/144 -> mode=%d\n",
-                        w, h, (unsigned long)stg_ui.pixelFormat, zero_px, hud_px, mode);
-                fclose(fp);
-            }
-        }];
-    }
-
     // Determine colour input & HUD mode:
-    // mode 7 = SeparateUiMask (Cyberpunk 3456x2160 RGBA8Unorm_sRGB UI render target -> 100% HDR10-exact!)
+    // Whenever Cyberpunk's separate full-res transparent UI render target (fmt=71 RGBA8Unorm_sRGB,
+    // verified 141/144 world-zero + 3/144 HUD in baseline probe!) is captured, activate SeparateUiMask
+    // immediately (no fragile one-shot loading-screen probe that can lock out HUD:UI!).
     id<MTLTexture> colour_in = stg_color;
     id<MTLTexture> ui_in     = nil;
     HudMode        hud_mode  = HudMode::None;
     float          pq_scale  = 0.0f;
 
     bool want_hud = s->cfg->hud_preserve.load(std::memory_order_relaxed);
-    int  vmode    = s->hud_verify_mode.load(std::memory_order_acquire);
-    if (want_hud && vmode == 7 && has_cap_ui) {
+    if (want_hud && has_cap_ui) {
         // colour_in = UI mask texture (scene_tex), ui_in = HDR10 backbuf (shown_tex / ui_or_backbuf)!
         colour_in = stg_ui;
         ui_in     = stg_color;

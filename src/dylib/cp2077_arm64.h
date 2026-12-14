@@ -74,6 +74,10 @@ public:
     // Feeds MetalFX-calibrated sensitivity as fallback if look_turn hasn't seen mouse movement yet.
     void set_fallback_calibration(double rpc_x, double rpc_y);
 
+    // Injects synthetic mouse counts directly into Cyberpunk's look_turn return value (used by fw_autotest
+    // for zero-permission, 100% repeatable standardized camera sweeps!).
+    void inject_synthetic_look(double dx, double dy);
+
     struct Impl;
 private:
     Impl* impl_ = nullptr;

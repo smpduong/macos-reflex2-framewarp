@@ -17,11 +17,15 @@
 #include "dylib/metal_hooks.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mach/mach_time.h>
+#include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 using namespace fw;
 
@@ -443,7 +447,8 @@ static void metal_framewarp_dylib_init() {
     });
 
     // Lightweight 25ms command-file watcher (/tmp/fw_cmd) for standardized automated testing (`fw_autotest`).
-    // Costs ~0.5us when absent; lets scripts trigger named bursts & A/B config switches without restarting the game!
+    // Supports config toggles, named burst triggers, and 250Hz zero-permission in-process synthetic sweeps!
+    static dispatch_queue_t  s_sweep_q   = dispatch_queue_create("com.framewarp.autotest", DISPATCH_QUEUE_SERIAL);
     static dispatch_source_t s_cmd_timer = nil;
     s_cmd_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                                          dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0));
@@ -454,36 +459,107 @@ static void metal_framewarp_dylib_init() {
         if (stat("/tmp/fw_cmd", &st) != 0) return;
         FILE* f = fopen("/tmp/fw_cmd", "r");
         if (!f) return;
-        char buf[512] = {};
+        char buf[4096] = {};
         size_t n = fread(buf, 1, sizeof(buf) - 1, f);
         fclose(f);
         unlink("/tmp/fw_cmd");
         if (n == 0) return;
 
+        struct SweepOp {
+            bool        is_pause = false;
+            int32_t     dx = 0, dy = 0;
+            int         dur_ms = 0;
+            int         snap_ms = -1;
+            std::string snap_label;
+        };
+        std::vector<SweepOp> batch;
+
         char* saveptr = nullptr;
         for (char* line = strtok_r(buf, "\r\n", &saveptr); line; line = strtok_r(nullptr, "\r\n", &saveptr)) {
-            char verb[64] = {}, arg[256] = {};
-            int got = sscanf(line, "%63s %255s", verb, arg);
+            char verb[64] = {}, a1[256] = {}, a2[64] = {}, a3[64] = {}, a4[64] = {}, a5[256] = {};
+            int got = sscanf(line, "%63s %255s %63s %63s %63s %255s", verb, a1, a2, a3, a4, a5);
             if (got < 1) continue;
             if (strcmp(verb, "snap") == 0) {
-                trigger_frame_burst(got >= 2 ? arg : nullptr);
+                trigger_frame_burst(got >= 2 ? a1 : nullptr);
             } else if (strcmp(verb, "warp") == 0 && got >= 2 && g_cfg) {
-                g_cfg->enabled.store(atoi(arg) != 0, std::memory_order_relaxed);
-                fprintf(stderr, "[FrameWarp] Cmd: warp -> %d\n", atoi(arg) != 0);
+                g_cfg->enabled.store(atoi(a1) != 0, std::memory_order_relaxed);
+                fprintf(stderr, "[FrameWarp] Cmd: warp -> %d\n", atoi(a1) != 0);
             } else if (strcmp(verb, "ahead") == 0 && got >= 2 && g_cfg) {
-                float v = std::clamp(float(atof(arg)), 0.0f, 2.0f);
+                float v = std::clamp(float(atof(a1)), 0.0f, 2.0f);
                 g_cfg->draw_ahead.store(v, std::memory_order_relaxed);
                 fprintf(stderr, "[FrameWarp] Cmd: draw_ahead -> %.2f\n", v);
             } else if (strcmp(verb, "delay") == 0 && got >= 2 && g_cfg) {
-                int v = std::clamp(atoi(arg), 0, 50);
+                int v = std::clamp(atoi(a1), 0, 50);
                 g_cfg->input_delay_ms.store(v, std::memory_order_relaxed);
                 fprintf(stderr, "[FrameWarp] Cmd: input_delay_ms -> %d\n", v);
             } else if (strcmp(verb, "hud") == 0 && got >= 2 && g_cfg) {
-                g_cfg->hud_preserve.store(atoi(arg) != 0, std::memory_order_relaxed);
-                fprintf(stderr, "[FrameWarp] Cmd: hud_preserve -> %d\n", atoi(arg) != 0);
+                g_cfg->hud_preserve.store(atoi(a1) != 0, std::memory_order_relaxed);
+                fprintf(stderr, "[FrameWarp] Cmd: hud_preserve -> %d\n", atoi(a1) != 0);
             } else if (strcmp(verb, "auto_burst") == 0 && got >= 2) {
-                set_auto_burst_enabled(atoi(arg) != 0);
+                set_auto_burst_enabled(atoi(a1) != 0);
+            } else if (strcmp(verb, "sweep") == 0 && got >= 4) {
+                SweepOp op{};
+                op.dx      = atoi(a1);
+                op.dy      = atoi(a2);
+                op.dur_ms  = std::clamp(atoi(a3), 4, 5000);
+                op.snap_ms = (got >= 5) ? atoi(a4) : -1;
+                if (got >= 6 && strcmp(a5, "-") != 0) op.snap_label = a5;
+                batch.push_back(std::move(op));
+            } else if (strcmp(verb, "pause") == 0 && got >= 2) {
+                SweepOp op{};
+                op.is_pause = true;
+                op.dur_ms   = std::clamp(atoi(a1), 1, 5000);
+                batch.push_back(std::move(op));
             }
+        }
+
+        if (!batch.empty()) {
+            dispatch_async(s_sweep_q, ^{
+                mach_timebase_info_data_t tb{};
+                mach_timebase_info(&tb);
+                auto us_to_mach = [&](uint64_t us) { return (us * 1000ULL * tb.denom) / tb.numer; };
+                constexpr int kTickMs = 4; // 250 Hz exact pacing
+                uint64_t tick_mach = us_to_mach(uint64_t(kTickMs) * 1000ULL);
+
+                for (const auto& op : batch) {
+                    if (op.is_pause) {
+                        mach_wait_until(mach_absolute_time() + us_to_mach(uint64_t(op.dur_ms) * 1000ULL));
+                        continue;
+                    }
+                    int ticks = std::max(1, op.dur_ms / kTickMs);
+                    double sx = double(op.dx) / double(ticks);
+                    double sy = double(op.dy) / double(ticks);
+                    double ax = 0.0, ay = 0.0;
+                    int32_t sent_x = 0, sent_y = 0;
+                    bool snapped = false;
+                    uint64_t next_t = mach_absolute_time();
+
+                    for (int i = 0; i < ticks; ++i) {
+                        if (op.snap_ms >= 0 && !snapped && (i * kTickMs) >= op.snap_ms) {
+                            unlink("/tmp/fw_last_burst.txt");
+                            trigger_frame_burst(op.snap_label.empty() ? nullptr : op.snap_label.c_str());
+                            snapped = true;
+                        }
+                        ax += sx;
+                        ay += sy;
+                        int32_t dx = (i == ticks - 1) ? (op.dx - sent_x) : int32_t(std::lround(ax) - sent_x);
+                        int32_t dy = (i == ticks - 1) ? (op.dy - sent_y) : int32_t(std::lround(ay) - sent_y);
+                        sent_x += dx;
+                        sent_y += dy;
+                        if (dx != 0 || dy != 0) {
+                            if (g_input)    g_input->inject_accel_delta(double(dx), double(dy), now_us());
+                            if (g_cp_hooks) g_cp_hooks->inject_synthetic_look(double(dx), double(dy));
+                        }
+                        next_t += tick_mach;
+                        mach_wait_until(next_t);
+                    }
+                }
+                if (FILE* df = fopen("/tmp/fw_sweep_done.tmp", "w")) {
+                    fprintf(df, "ok\n");
+                    fclose(df);
+                    rename("/tmp/fw_sweep_done.tmp", "/tmp/fw_sweep_done.txt");
+                }
+            });
         }
     });
     dispatch_resume(s_cmd_timer);

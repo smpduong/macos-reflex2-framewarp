@@ -227,6 +227,8 @@ struct CyberpunkARM64Hooks::Impl {
     uint32_t           looks_since_cam = 0;
     double             smooth_vx     = 0.0;
     double             smooth_vy     = 0.0;
+    double             syn_dx        = 0.0;
+    double             syn_dy        = 0.0;
 
     // Exact macOS ARM64 ABI function pointers (disassembly-verified on UUID 2646BB61-...)
     using LookTurnFn       = RedEulerAngles (*)(void*, float*, float*, void*, void*);
@@ -283,6 +285,28 @@ static RedEulerAngles detour_look_turn(void* self, float* step, float* zoom, voi
     bool sticked = (said[2] != 0.0 || said[3] != 0.0);
 
     std::lock_guard<std::mutex> lk(impl->mtx);
+    // Drain any synthetic autotest camera deltas into Cyberpunk's live look_turn output
+    // (100% real REDengine camera -> Draw Ahead -> MetalFX -> Frame Warp pipeline, zero OS Accessibility needed!)
+    if (impl->syn_dx != 0.0 || impl->syn_dy != 0.0) {
+        double sdx = impl->syn_dx;
+        double sdy = impl->syn_dy;
+        impl->syn_dx = 0.0;
+        impl->syn_dy = 0.0;
+        constexpr double kDefRpc = -0.0022689280275926284; // -0.130000 deg/cnt (verified CP2077 default)
+        double rx = (std::fabs(impl->fallback_rpc_x) > 1e-6)
+                        ? impl->fallback_rpc_x
+                        : ((std::fabs(impl->look.rad_per_count_x) > 1e-6) ? impl->look.rad_per_count_x : kDefRpc);
+        double ry = (std::fabs(impl->fallback_rpc_y) > 1e-6)
+                        ? impl->fallback_rpc_y
+                        : ((std::fabs(impl->look.rad_per_count_y) > 1e-6) ? impl->look.rad_per_count_y : rx);
+        constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
+        out.yaw   += float(sdx * rx * kRadToDeg);
+        out.pitch += float(sdy * ry * kRadToDeg);
+        said[0]   += sdx;
+        said[1]   -= sdy;
+        yaw_rad    = double(out.yaw)   * kDegToRad;
+        pitch_rad  = double(out.pitch) * kDegToRad;
+    }
     impl->look.last_look_us = now_us();
     impl->look.look_calls++;
     impl->looks_since_cam++;
@@ -707,6 +731,13 @@ void CyberpunkARM64Hooks::set_fallback_calibration(double rpc_x, double rpc_y) {
     std::lock_guard<std::mutex> lk(impl_->mtx);
     impl_->fallback_rpc_x = rpc_x;
     impl_->fallback_rpc_y = rpc_y;
+}
+
+void CyberpunkARM64Hooks::inject_synthetic_look(double dx, double dy) {
+    if (!impl_) return;
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    impl_->syn_dx += dx;
+    impl_->syn_dy += dy;
 }
 
 } // namespace fw

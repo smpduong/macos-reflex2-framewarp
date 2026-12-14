@@ -132,25 +132,25 @@ private:
     CGPoint          base_pos_{};
 };
 
-static std::string wait_for_burst_done(int timeout_ms = 5000) {
+static std::string wait_for_file(const char* path, int timeout_ms = 8000) {
     int waited = 0;
     while (waited < timeout_ms && !g_stop.load()) {
-        std::ifstream ifs("/tmp/fw_last_burst.txt");
+        std::ifstream ifs(path);
         if (ifs.good()) {
-            std::string path;
-            std::getline(ifs, path);
-            if (!path.empty()) return path;
+            std::string line;
+            std::getline(ifs, line);
+            if (!line.empty()) return line;
         }
-        sleep_ms(40);
-        waited += 40;
+        sleep_ms(30);
+        waited += 30;
     }
     return "";
 }
 
-static bool run_suite(MotionDriver& drv, const std::string& run_prefix) {
+static bool run_suite(MotionDriver& drv, const std::string& run_prefix, bool use_cgevent) {
     // Counts calibrated against Cyberpunk's verified ~0.130 deg/count:
     //   120 deg/s  -> ~923 counts/s   (554 counts over 600 ms = ~72 deg)
-    //   360 deg/s  -> ~2769 counts/s  (1385 counts over 500 ms = ~180 deg)
+    //   360 deg/s  -> ~2769 counts/s  (1384 counts over 500 ms = ~180 deg)
     //   420 deg/s  -> ~3230 counts/s
     //   +25 deg up -> -192 counts vertically (negative Y = look UP)
     struct TestStep {
@@ -172,53 +172,74 @@ static bool run_suite(MotionDriver& drv, const std::string& run_prefix) {
         printf("[Autotest] Running %-18s : %s\n", t.id, t.desc);
         fflush(stdout);
 
-        if (strcmp(t.id, "T1_slow_pan") == 0) {
-            drv.sweep(+554, 0, 600, 180, label);
-            sleep_ms(120);
-            drv.sweep(-554, 0, 500);
-        } else if (strcmp(t.id, "T2_fast_pan") == 0) {
-            drv.sweep(+1384, 0, 500, 140, label);
-            sleep_ms(120);
-            drv.sweep(-1384, 0, 500);
-        } else if (strcmp(t.id, "T3_whip_reversal") == 0) {
-            // Whip right 240ms (+776), trigger burst 60ms before reversal so burst captures peak + turn-around!
-            drv.sweep(+776, 0, 240, 170, label);
-            drv.sweep(-1292, 0, 400);
-            sleep_ms(120);
-            drv.sweep(+516, 0, 300); // Exact zero-sum return: +776 - 1292 + 516 = 0
-        } else if (strcmp(t.id, "T4_elevated_pan") == 0) {
-            drv.sweep(0, -192, 220); // Pitch UP +25 deg
-            sleep_ms(160);
-            drv.sweep(+1154, 0, 500, 140, label); // 300 deg/s horizontal pan while elevated
-            sleep_ms(120);
-            drv.sweep(-1154, 0, 450);
-            sleep_ms(100);
-            drv.sweep(0, +192, 220); // Exact zero-sum pitch return
-        } else if (strcmp(t.id, "T5_stop_settle") == 0) {
-            // Fast 360 deg/s pan for 300ms (+830), trigger burst 50ms before instant dead-stop
-            drv.sweep(+830, 0, 300, 240, label);
-            sleep_ms(450); // Hold dead still so burst captures stop + post-stop lock
-            drv.sweep(-830, 0, 450);
+        unlink("/tmp/fw_last_burst.txt");
+        unlink("/tmp/fw_sweep_done.txt");
+
+        if (!use_cgevent) {
+            // Zero-permission, <5us-gap in-process 250Hz synthetic sweep via /tmp/fw_cmd!
+            std::string batch;
+            if (strcmp(t.id, "T1_slow_pan") == 0) {
+                batch = "sweep 554 0 600 180 " + label + "\npause 120\nsweep -554 0 500 -1 -\n";
+            } else if (strcmp(t.id, "T2_fast_pan") == 0) {
+                batch = "sweep 1384 0 500 140 " + label + "\npause 120\nsweep -1384 0 500 -1 -\n";
+            } else if (strcmp(t.id, "T3_whip_reversal") == 0) {
+                batch = "sweep 776 0 240 170 " + label + "\nsweep -1292 0 400 -1 -\npause 120\nsweep 516 0 300 -1 -\n";
+            } else if (strcmp(t.id, "T4_elevated_pan") == 0) {
+                batch = "sweep 0 -192 220 -1 -\npause 160\nsweep 1154 0 500 140 " + label +
+                        "\npause 120\nsweep -1154 0 450 -1 -\npause 100\nsweep 0 192 220 -1 -\n";
+            } else if (strcmp(t.id, "T5_stop_settle") == 0) {
+                batch = "sweep 830 0 300 240 " + label + "\npause 450\nsweep -830 0 450 -1 -\n";
+            }
+            send_fw_cmd(batch);
+            wait_for_file("/tmp/fw_sweep_done.txt", 8000);
+        } else {
+            if (strcmp(t.id, "T1_slow_pan") == 0) {
+                drv.sweep(+554, 0, 600, 180, label);
+                sleep_ms(120);
+                drv.sweep(-554, 0, 500);
+            } else if (strcmp(t.id, "T2_fast_pan") == 0) {
+                drv.sweep(+1384, 0, 500, 140, label);
+                sleep_ms(120);
+                drv.sweep(-1384, 0, 500);
+            } else if (strcmp(t.id, "T3_whip_reversal") == 0) {
+                drv.sweep(+776, 0, 240, 170, label);
+                drv.sweep(-1292, 0, 400);
+                sleep_ms(120);
+                drv.sweep(+516, 0, 300);
+            } else if (strcmp(t.id, "T4_elevated_pan") == 0) {
+                drv.sweep(0, -192, 220);
+                sleep_ms(160);
+                drv.sweep(+1154, 0, 500, 140, label);
+                sleep_ms(120);
+                drv.sweep(-1154, 0, 450);
+                sleep_ms(100);
+                drv.sweep(0, +192, 220);
+            } else if (strcmp(t.id, "T5_stop_settle") == 0) {
+                drv.sweep(+830, 0, 300, 240, label);
+                sleep_ms(450);
+                drv.sweep(-830, 0, 450);
+            }
         }
 
-        std::string saved = wait_for_burst_done(5000);
+        std::string saved = wait_for_file("/tmp/fw_last_burst.txt", 5000);
         if (!saved.empty()) {
             printf("           -> Saved %s\n", saved.c_str());
             ok_count++;
         } else {
             printf("           -> [WARN] Timed out waiting for burst (is Cyberpunk unpaused & in-game?)\n");
         }
-        sleep_ms(300);
+        sleep_ms(280);
     }
     return ok_count > 0;
 }
 
 static void usage(const char* argv0) {
-    printf("Usage: %s [--prefix NAME] [--wait-sec N] [--ab-ahead] [--ab-warp] [--no-activate]\n", argv0);
+    printf("Usage: %s [--prefix NAME] [--wait-sec N] [--ab-ahead] [--ab-warp] [--cgevent] [--no-activate]\n", argv0);
     printf("  --prefix NAME  : Directory prefix under test_results/snaps/ (default: auto_YYYYMMDD_HHMMSS)\n");
     printf("  --wait-sec N   : Countdown seconds before moving camera (default: 2)\n");
     printf("  --ab-ahead     : Run full 5-test suite at Draw Ahead=0.00 AND 0.65 back-to-back\n");
     printf("  --ab-warp      : Run full 5-test suite with Frame Warp=OFF AND ON back-to-back\n");
+    printf("  --cgevent      : Use OS CGEventPost (requires Accessibility) instead of zero-permission in-process sweep\n");
     printf("  --no-activate  : Do not auto-focus Cyberpunk 2077 window\n");
 }
 
@@ -239,6 +260,7 @@ int main(int argc, char** argv) {
     int  wait_sec      = 2;
     bool ab_ahead      = false;
     bool ab_warp       = false;
+    bool use_cgevent   = false;
     bool do_activate   = true;
 
     for (int i = 1; i < argc; ++i) {
@@ -250,6 +272,8 @@ int main(int argc, char** argv) {
             ab_ahead = true;
         } else if (strcmp(argv[i], "--ab-warp") == 0) {
             ab_warp = true;
+        } else if (strcmp(argv[i], "--cgevent") == 0) {
+            use_cgevent = true;
         } else if (strcmp(argv[i], "--no-activate") == 0) {
             do_activate = false;
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
@@ -258,7 +282,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (!AXIsProcessTrusted()) {
+    if (use_cgevent && !AXIsProcessTrusted()) {
         fprintf(stderr, "[Autotest] WARNING: Terminal does not appear to have macOS Accessibility permission.\n");
         fprintf(stderr, "           If camera does not move, enable Terminal in System Settings -> Privacy & Security -> Accessibility.\n");
     }
@@ -271,8 +295,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    printf("[Autotest] Starting standardized 5-pattern sweep (prefix=%s) in %d s — hands off mouse!\n",
-           prefix.c_str(), wait_sec);
+    printf("[Autotest] Starting standardized 5-pattern sweep (%s, prefix=%s) in %d s — hands off mouse!\n",
+           use_cgevent ? "CGEventPost" : "in-process 250Hz", prefix.c_str(), wait_sec);
     fflush(stdout);
     sleep_ms(wait_sec * 1000);
 
@@ -285,28 +309,28 @@ int main(int argc, char** argv) {
         printf("\n=== A/B Pass A: Draw Ahead = 0.00 ===\n");
         send_fw_cmd("ahead 0.00");
         sleep_ms(200);
-        run_suite(drv, prefix + "_DA00");
+        run_suite(drv, prefix + "_DA00", use_cgevent);
 
         if (!g_stop.load()) {
             printf("\n=== A/B Pass B: Draw Ahead = 0.65 ===\n");
             send_fw_cmd("ahead 0.65");
             sleep_ms(200);
-            run_suite(drv, prefix + "_DA65");
+            run_suite(drv, prefix + "_DA65", use_cgevent);
         }
     } else if (ab_warp) {
         printf("\n=== A/B Pass A: Frame Warp = OFF (Control) ===\n");
         send_fw_cmd("warp 0");
         sleep_ms(200);
-        run_suite(drv, prefix + "_WARP0");
+        run_suite(drv, prefix + "_WARP0", use_cgevent);
 
         if (!g_stop.load()) {
             printf("\n=== A/B Pass B: Frame Warp = ON ===\n");
             send_fw_cmd("warp 1");
             sleep_ms(200);
-            run_suite(drv, prefix + "_WARP1");
+            run_suite(drv, prefix + "_WARP1", use_cgevent);
         }
     } else {
-        run_suite(drv, prefix);
+        run_suite(drv, prefix, use_cgevent);
     }
 
     // Restore automatic burst setting cleanly

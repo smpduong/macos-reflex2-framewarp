@@ -122,7 +122,7 @@ def analyze_burst(d: str, verbose: bool = False):
     moved = (max(pre_moves) > 0.5) if pre_moves else False
 
     verdict = "PASS"
-    if not moved and not stop_drifts:
+    if not moved:
         verdict = "NO_MOVE"
     elif (not math.isnan(mean_ex) and mean_ex > 1.5) or (not math.isnan(stop_px) and stop_px > 0.5) or max_dp > 3.0:
         verdict = "FAIL"

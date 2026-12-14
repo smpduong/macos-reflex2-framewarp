@@ -396,6 +396,41 @@ uint64_t RawInputCapture::mouse_at_time_f(uint64_t target_us, double& sum_x, dou
         return 0;
     }
     uint64_t oldest = (newest > kRingSize - 2) ? (newest - (kRingSize - 2)) : 1;
+    // If target_us is AFTER the newest coalesced CGEventTap packet, bridge seamlessly using 1000Hz IOHID!
+    if (use_acc) {
+        const MouseReport& top = rb[newest % kRingSize];
+        if (target_us > top.us && (target_us - top.us) <= 25000ULL) {
+            uint64_t rnewest = count_.load(std::memory_order_acquire);
+            if (rnewest > 0) {
+                uint64_t roldest = (rnewest > kRingSize - 2) ? (rnewest - (kRingSize - 2)) : 1;
+                double rx = double(ring_[rnewest % kRingSize].sum_x);
+                double ry = double(ring_[rnewest % kRingSize].sum_y);
+                for (uint64_t rs = rnewest; rs >= roldest; --rs) {
+                    const MouseReport& rr = ring_[rs % kRingSize];
+                    if (rr.us <= target_us || rs == roldest) {
+                        rx = double(rr.sum_x);
+                        ry = double(rr.sum_y);
+                        if (rs < rnewest && rr.us < target_us) {
+                            const MouseReport& rn = ring_[(rs + 1) % kRingSize];
+                            if (rn.us > rr.us && (rn.us - rr.us) <= 25000ULL && target_us < rn.us) {
+                                double t = double(target_us - rr.us) / double(rn.us - rr.us);
+                                rx += double(rn.sum_x - rr.sum_x) * t;
+                                ry += double(rn.sum_y - rr.sum_y) * t;
+                            }
+                        }
+                        break;
+                    }
+                }
+                double drx = rx - double(last_accel_raw_x_.load(std::memory_order_relaxed));
+                double dry = ry - double(last_accel_raw_y_.load(std::memory_order_relaxed));
+                if (std::fabs(drx) <= 200.0 && std::fabs(dry) <= 200.0) {
+                    sum_x = top.sum_xf + drx * accel_per_raw_x_.load(std::memory_order_relaxed);
+                    sum_y = top.sum_yf + dry * accel_per_raw_y_.load(std::memory_order_relaxed);
+                    return newest;
+                }
+            }
+        }
+    }
     for (uint64_t s = newest; s >= oldest; --s) {
         const MouseReport& r = rb[s % kRingSize];
         if (r.us <= target_us || s == oldest) {

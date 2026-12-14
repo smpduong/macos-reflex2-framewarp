@@ -173,11 +173,13 @@ struct HookState {
 
     // Dedicated private snapshots copied inside hook_fi_encode so Cyberpunk can never overwrite
     // colorTexture (HUDless real), outputTexture (HUDless interp), or depthTexture mid-flight!
+    static constexpr uint32_t kDupSlots = 8;
     id<MTLTexture>       fi_color_copy[kStagingSlots]  = {};
     id<MTLTexture>       fi_interp_copy[kStagingSlots] = {};
     id<MTLTexture>       fi_depth_copy[kStagingSlots]  = {};
-    id<MTLBuffer>        fi_dup_buf[kStagingSlots]     = {};
+    id<MTLBuffer>        fi_dup_buf[kDupSlots]         = {};
     uint32_t             fi_copy_idx      = 0;
+    uint32_t             fi_dup_idx       = 0;
 
     // Present FPS / cadence tracking
     uint64_t             present_window_us = 0;
@@ -196,6 +198,14 @@ struct HookState {
     bool                      has_pending_fi = false;
     QueuedPresent             pending_fi_interp{};
     QueuedPresent             pending_fi_real{};
+    bool                      has_last_popped = false;
+    QueuedPresent             last_popped_qframe{};
+
+    // Dynamic 1:1 FG aim spacing (eliminates 2:1 GPU wake judder: 7.5ms interp vs 15ms real -> 11.25ms / 11.25ms!)
+    std::atomic<uint64_t>     fg_last_real_wake_us{0};
+    std::atomic<uint64_t>     fg_last_interp_wake_us{0};
+    std::atomic<uint64_t>     fg_base_period_us{22000};
+    std::atomic<uint64_t>     fg_real_spacing_us{0};
 
     // Lag-correlated sensitivity solver: finds exact mouse->FI_ENC pipeline lag L* and constant S_x, S_y
     static constexpr size_t   kCalibHist = 28;
@@ -656,13 +666,14 @@ static void hook_fi_encode(id self, SEL _cmd, id cmdBufObj) {
                 post_interp_src = srcInterp;
                 post_interp_dst = ownedInterp;
                 post_real_dst   = ownedColor;
-                if (!s->fi_dup_buf[slot]) {
-                    s->fi_dup_buf[slot] = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
-                    s->fi_dup_buf[slot].label = [NSString stringWithFormat:@"FrameWarp.FiDup.%u", slot];
+                uint32_t dslot  = (s->fi_dup_idx++) % HookState::kDupSlots;
+                if (!s->fi_dup_buf[dslot]) {
+                    s->fi_dup_buf[dslot] = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+                    s->fi_dup_buf[dslot].label = [NSString stringWithFormat:@"FrameWarp.FiDup.%u", dslot];
                 }
-                if (s->fi_dup_buf[slot]) {
-                    *(float*)s->fi_dup_buf[slot].contents = 1.0f; // Default: not duplicate until GPU writes diff
-                    post_dup_buf = s->fi_dup_buf[slot];
+                if (s->fi_dup_buf[dslot]) {
+                    *(float*)s->fi_dup_buf[dslot].contents = 1.0f; // Default: not duplicate until GPU writes diff
+                    post_dup_buf = s->fi_dup_buf[dslot];
                 }
             }
             if (dev && srcDepth) {
@@ -928,7 +939,8 @@ static void hook_fi_encode(id self, SEL _cmd, id cmdBufObj) {
             q_real.hudless_color     = ownedColor;
             q_real.alt_hudless_color = ownedInterp;
             q_real.is_interp         = false;
-            q_real.cam_time_us   = real_cam_t;
+            q_real.dup_diff_buf      = nil;
+            q_real.cam_time_us       = real_cam_t;
             if (matched_da) {
                 q_real.has_handed = true;
                 q_real.handed_mx  = cur_da.read_mx;
@@ -1166,6 +1178,17 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         if (!s->present_fifo.empty()) {
             qframe = s->present_fifo.front();
             s->present_fifo.pop_front();
+            s->last_popped_qframe = qframe;
+            s->has_last_popped    = true;
+            has_qframe = true;
+        } else if (s->status.metalfx_interpolator_seen && s->has_last_popped &&
+                   s->last_popped_qframe.depth && s->last_popped_qframe.encoded_us > 0 &&
+                   now > s->last_popped_qframe.encoded_us &&
+                   (now - s->last_popped_qframe.encoded_us) < 120000ULL) {
+            // Never drop lead_yaw to 0.00 if present_fifo momentarily runs dry between FI_ENC calls!
+            qframe = s->last_popped_qframe;
+            qframe.is_interp    = false;
+            qframe.dup_diff_buf = nil;
             has_qframe = true;
         } else if (s->latest.depth && s->latest.has_matrices) {
             // Only reuse hudless_color in fallback mode when MetalFX FI is OFF (prevents mismatched HUD diff!)
@@ -1243,6 +1266,7 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         s->status.mouse_is_turning = false;
         s->present_fifo.clear();
         s->has_pending_fi = false;
+        s->has_last_popped = false;
         return;
     }
 
@@ -1286,29 +1310,11 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     }
 
     // Look up the EXACT lag-aligned mouse counts Cyberpunk used to render THIS queued frame (full sub-pixel double)!
-    // When Phase 4 Draw Ahead matched this frame, use the exact read_mx/my & lead_yaw/pitch baked into it!
-    // CRITICAL: If Apple MetalFX FrameInterpolator aborted optical flow on a fast pan (>9 deg/frame) and
-    // copied real(N) into outputTexture (GPU dup_diff < 0.008), automatically switch from 50% midpoint to
-    // real(N)'s exact camera — eliminates -20..-50 px backward teleports AND turns 45 FPS fallback into smooth 90 FPS!
-    int   fi_dup_detected = 0;
-    float fi_dup_diff     = -1.0f;
-    if (qframe.is_interp && qframe.dup_diff_buf != nil) {
-        fi_dup_diff = *(const float*)qframe.dup_diff_buf.contents;
-        if (fi_dup_diff >= 0.0f && fi_dup_diff < 0.008f) {
-            fi_dup_detected = 1;
-        }
-    }
-
+    // NOTE: dup_diff_buf (for Apple MetalFX fast-pan duplicate detection) is read INSIDE make_mats()
+    // at LateLatchGate GPU wakeup time — AFTER cmdBuf_FI has 100% finished writing it on the GPU!
     double q_mx = 0.0, q_my = 0.0;
     double baked_lead_yaw = 0.0, baked_lead_pitch = 0.0;
-    if (fi_dup_detected && qframe.has_real_handed) {
-        q_mx = qframe.real_handed_mx;
-        q_my = qframe.real_handed_my;
-        baked_lead_yaw   = qframe.real_lead_yaw;
-        baked_lead_pitch = qframe.real_lead_pitch;
-    } else if (fi_dup_detected && qframe.real_cam_time_us > 0) {
-        s->input->mouse_at_time_f(qframe.real_cam_time_us, q_mx, q_my);
-    } else if (qframe.has_handed) {
+    if (qframe.has_handed) {
         q_mx = qframe.handed_mx;
         q_my = qframe.handed_my;
         baked_lead_yaw   = qframe.lead_yaw;
@@ -1317,6 +1323,24 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         s->input->mouse_at_time_f(qframe.cam_time_us, q_mx, q_my);
     } else {
         s->input->latest_mouse_f(q_mx, q_my);
+    }
+
+    // Prepare paired real(N) fallback reference in case GPU dup_diff_buf detects a MetalFX duplicate frame!
+    double alt_mx = q_mx, alt_my = q_my;
+    double alt_lead_yaw = baked_lead_yaw, alt_lead_pitch = baked_lead_pitch;
+    bool   has_alt_real = false;
+    if (qframe.is_interp && qframe.dup_diff_buf != nil) {
+        if (qframe.has_real_handed) {
+            alt_mx = qframe.real_handed_mx;
+            alt_my = qframe.real_handed_my;
+            alt_lead_yaw   = qframe.real_lead_yaw;
+            alt_lead_pitch = qframe.real_lead_pitch;
+            has_alt_real = true;
+        } else if (qframe.real_cam_time_us > 0) {
+            s->input->mouse_at_time_f(qframe.real_cam_time_us, alt_mx, alt_my);
+            alt_lead_yaw = alt_lead_pitch = 0.0;
+            has_alt_real = true;
+        }
     }
 
     // Handle Advanced -> Freeze Frame: snapshot ONE frame into s->frozen_color and warp ONLY that snapshot!
@@ -1384,8 +1408,8 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
             bmeta->calib_x        = s->status.calib_rad_per_count_x;
             bmeta->calib_y        = s->status.calib_rad_per_count_y;
             bmeta->hud_mode       = static_cast<uint32_t>(hud_mode);
-            bmeta->fi_dup         = fi_dup_detected;
-            bmeta->fi_diff        = fi_dup_diff;
+            bmeta->fi_dup         = 0;
+            bmeta->fi_diff        = -1.0f;
         }
     }
 
@@ -1394,17 +1418,72 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     uint64_t enc_frame_idx = snap.frame_index;
     bool     enc_is_interp = is_fg_interp;
     uint64_t enc_cap_us    = snap.captured_us;
-    auto make_mats = [s, rendered_w2v, rendered_v2c, ref_mx, ref_my, spacing_us, zoom_deg,
-                      baked_lead_yaw, baked_lead_pitch, enc_frame_idx, enc_is_interp, enc_cap_us, now, bmeta]
+    bool     enc_fg_active = s->status.metalfx_interpolator_seen && !frozen;
+    id<MTLBuffer> enc_dup_buf = (!frozen && is_fg_interp) ? qframe.dup_diff_buf : nil;
+    auto make_mats = [s, rendered_w2v, rendered_v2c, ref_mx, ref_my, alt_mx, alt_my,
+                      alt_lead_yaw, alt_lead_pitch, has_alt_real, enc_dup_buf, enc_fg_active,
+                      spacing_us, zoom_deg, baked_lead_yaw, baked_lead_pitch,
+                      enc_frame_idx, enc_is_interp, enc_cap_us, now, bmeta]
                      (WarpMatricesGPU& out_m, uint64_t sample_us) -> bool {
+        uint64_t t_eff = sample_us ? sample_us : now;
+
+        // 1. Dynamic 1:1 Spaced FG Aims (chasmlol's FG pacing fix!):
+        //    MetalFX GPU wakes unevenly (~7.5ms for interp, ~15ms for real) while display scanout is 1:1 (~11.25ms each).
+        //    Pulling real=0's aim back by (real_gap - base_period/2) makes EVERY frame advance by an identical
+        //    half-period (11.25ms / 11.25ms), eliminating the 2:1 (-15px/-29px) micro-stutter completely!
+        uint64_t fg_back_us = 0ULL;
+        if (enc_fg_active && sample_us > 0) {
+            if (enc_is_interp) {
+                s->fg_last_interp_wake_us.store(t_eff, std::memory_order_relaxed);
+            } else {
+                uint64_t prev_r = s->fg_last_real_wake_us.exchange(t_eff, std::memory_order_relaxed);
+                uint64_t prev_i = s->fg_last_interp_wake_us.load(std::memory_order_relaxed);
+                if (prev_r > 0 && t_eff > prev_r) {
+                    uint64_t dt_r = t_eff - prev_r;
+                    if (dt_r >= 8000ULL && dt_r <= 80000ULL) {
+                        uint64_t cur_p = s->fg_base_period_us.load(std::memory_order_relaxed);
+                        uint64_t new_p = (cur_p * 7 + dt_r) / 8;
+                        s->fg_base_period_us.store(new_p, std::memory_order_relaxed);
+                        if (prev_i > prev_r && t_eff > prev_i) {
+                            uint64_t gap_ir = t_eff - prev_i;
+                            uint64_t half_p = new_p / 2;
+                            uint64_t want = (gap_ir > half_p) ? std::min<uint64_t>(gap_ir - half_p, new_p / 3) : 0ULL;
+                            uint64_t cur_sp = s->fg_real_spacing_us.load(std::memory_order_relaxed);
+                            s->fg_real_spacing_us.store((cur_sp * 3 + want) / 4, std::memory_order_relaxed);
+                        }
+                    }
+                }
+                fg_back_us = s->fg_real_spacing_us.load(std::memory_order_relaxed);
+            }
+        } else if (enc_fg_active && !enc_is_interp) {
+            fg_back_us = s->fg_real_spacing_us.load(std::memory_order_relaxed);
+        }
+
+        // 2. Late-Latched GPU Duplicate-Frame Check (now guaranteed AFTER cmdBuf_FI finished on GPU!):
+        //    If Apple MetalFX optical flow aborted and duplicated real(N) into outputTexture (diff < 0.008),
+        //    use real(N)'s exact camera instead of the 50% midpoint -> ZERO -50px backward teleports!
+        double eff_ref_mx = ref_mx, eff_ref_my = ref_my;
+        double eff_lead_y = baked_lead_yaw, eff_lead_p = baked_lead_pitch;
+        int    dup_det    = 0;
+        float  dup_diff   = -1.0f;
+        if (enc_dup_buf != nil && has_alt_real) {
+            dup_diff = *(const float*)enc_dup_buf.contents;
+            if (dup_diff >= 0.0f && dup_diff < 0.008f) {
+                dup_det    = 1;
+                eff_ref_mx = alt_mx;
+                eff_ref_my = alt_my;
+                eff_lead_y = alt_lead_yaw;
+                eff_lead_p = alt_lead_pitch;
+            }
+        }
+
         int delay_ms = s->cfg->input_delay_ms.load(std::memory_order_relaxed);
-        uint64_t back_us = uint64_t(delay_ms) * 1000ULL + spacing_us;
-        uint64_t t_eff   = sample_us ? sample_us : now;
+        uint64_t back_us = uint64_t(delay_ms) * 1000ULL + spacing_us + fg_back_us;
         uint64_t aim_us  = (back_us > 0 && t_eff > back_us) ? (t_eff - back_us) : 0ULL;
 
         float dyaw = 0.0f, dpitch = 0.0f;
         double cur_mx = 0.0, cur_my = 0.0;
-        compute_delta_angles(s, ref_mx, ref_my, aim_us, baked_lead_yaw, baked_lead_pitch,
+        compute_delta_angles(s, eff_ref_mx, eff_ref_my, aim_us, eff_lead_y, eff_lead_p,
                              dyaw, dpitch, &cur_mx, &cur_my);
 
         simd::float4x4 target_v2c = zoom_out_projection(rendered_v2c, zoom_deg);
@@ -1416,13 +1495,19 @@ static void perform_present_warp(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
             s->telemetry->last_warp_deg.store(deg, std::memory_order_relaxed);
         }
         if (bmeta) {
-            bmeta->late_us    = t_eff;
-            bmeta->gpu_age_us = int64_t(t_eff - enc_cap_us);
-            bmeta->warp_deg   = deg;
-            bmeta->dyaw_deg   = dyaw * 57.29578f;
-            bmeta->dpitch_deg = dpitch * 57.29578f;
-            bmeta->cur_mx     = cur_mx;
-            bmeta->cur_my     = cur_my;
+            bmeta->late_us        = t_eff;
+            bmeta->gpu_age_us     = int64_t(t_eff - enc_cap_us);
+            bmeta->warp_deg       = deg;
+            bmeta->dyaw_deg       = dyaw * 57.29578f;
+            bmeta->dpitch_deg     = dpitch * 57.29578f;
+            bmeta->ref_mx         = eff_ref_mx;
+            bmeta->ref_my         = eff_ref_my;
+            bmeta->lead_yaw_deg   = eff_lead_y * 57.29578;
+            bmeta->lead_pitch_deg = eff_lead_p * 57.29578;
+            bmeta->cur_mx         = cur_mx;
+            bmeta->cur_my         = cur_my;
+            bmeta->fi_dup         = dup_det;
+            bmeta->fi_diff        = dup_diff;
             int64_t rmx = 0, rmy = 0;
             s->input->latest_raw_mouse(rmx, rmy);
             bmeta->raw_mx = rmx;

@@ -219,9 +219,9 @@ kernel void fw_resolve_and_inpaint(
                 float2 inward  = normalize(float2(0.5f) - clmp_uv + float2(1e-5f));
                 float  over_uv = length(raw_uv - clmp_uv);
                 float  aspect  = fsize.x / max(fsize.y, 1.0f);
-                float  r_x     = clamp(over_uv * 0.45f, 1.5f / fsize.x, 0.032f);
+                float  r_x     = clamp(over_uv * 0.65f, 1.5f / fsize.x, 0.075f);
                 float  r_y     = r_x * aspect;
-                float2 base_uv = clamp(clmp_uv + inward * (r_x * 0.65f),
+                float2 base_uv = clamp(clmp_uv + inward * (r_x * 0.70f),
                                        float2(1.5f) / fsize, 1.0f - float2(1.5f) / fsize);
                 float3 acc = colour_tex.sample(lin, clmp_uv).rgb * 0.16f;
                 acc += colour_tex.sample(lin, base_uv).rgb * 0.20f;

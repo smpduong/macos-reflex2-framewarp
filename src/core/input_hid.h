@@ -102,6 +102,10 @@ private:
     std::atomic<uint64_t> accel_count_{0};
     double                accel_accum_x_ = 0.0;
     double                accel_accum_y_ = 0.0;
+    std::atomic<int64_t>  last_accel_raw_x_{0};
+    std::atomic<int64_t>  last_accel_raw_y_{0};
+    std::atomic<double>   accel_per_raw_x_{1.5};
+    std::atomic<double>   accel_per_raw_y_{1.5};
     std::atomic<bool>     prefer_accel_{true};
     std::atomic<bool>     accel_active_{false};
 

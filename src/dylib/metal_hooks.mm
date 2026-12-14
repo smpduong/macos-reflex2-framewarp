@@ -567,10 +567,11 @@ static void compute_delta_angles(HookState* s, double ref_x, double ref_y, uint6
     double dx = cur_x - ref_x;
     double dy = cur_y - ref_y;
 
-    // Clamp max single-frame warp to +/- 18 deg during normal play (or +/- 65 deg when Freeze Frame is active)
+    // Clamp max single-frame warp to +/- 35 deg during normal play (prevents 18-deg rubber-wall clip on
+    // fast 500 deg/s flicks!) or +/- 65 deg when Freeze Frame is active.
     bool frozen = s->cfg && s->cfg->freeze_frame.load(std::memory_order_relaxed);
-    double max_yaw   = frozen ? 1.15 : 0.32;
-    double max_pitch = frozen ? 0.90 : 0.25;
+    double max_yaw   = frozen ? 1.15 : 0.61;
+    double max_pitch = frozen ? 0.90 : 0.44;
     out_dyaw   = float(std::clamp(dx * rpc_x * scale - baked_lead_yaw,   -max_yaw,   max_yaw));
     out_dpitch = float(std::clamp(dy * rpc_y * scale - baked_lead_pitch, -max_pitch, max_pitch));
 }

@@ -278,6 +278,27 @@ void RawInputCapture::inject_accel_delta(double dx, double dy, uint64_t timestam
     dst.sum_yf = accel_accum_y_;
     dst.us     = timestamp_us ? timestamp_us : now_us();
 
+    // Sync raw IOHID anchor & instantaneous accel/raw scale so latest_mouse_f() can bridge
+    // 1000Hz hardware HID packets across macOS WindowServer CGEventTap coalescing gaps!
+    uint64_t rseq = count_.load(std::memory_order_acquire);
+    if (rseq > 0) {
+        const MouseReport& rr = ring_[rseq % kRingSize];
+        int64_t prev_rx = last_accel_raw_x_.exchange(rr.sum_x, std::memory_order_relaxed);
+        int64_t prev_ry = last_accel_raw_y_.exchange(rr.sum_y, std::memory_order_relaxed);
+        int64_t drx = rr.sum_x - prev_rx;
+        int64_t dry = rr.sum_y - prev_ry;
+        if (std::abs(drx) >= 2 && std::fabs(dx) >= 1.0 && (dx * double(drx)) > 0.0) {
+            double ratio = std::clamp(dx / double(drx), 0.5, 4.0);
+            double cur = accel_per_raw_x_.load(std::memory_order_relaxed);
+            accel_per_raw_x_.store(cur * 0.75 + ratio * 0.25, std::memory_order_relaxed);
+        }
+        if (std::abs(dry) >= 2 && std::fabs(dy) >= 1.0 && (dy * double(dry)) > 0.0) {
+            double ratio = std::clamp(dy / double(dry), 0.5, 4.0);
+            double cur = accel_per_raw_y_.load(std::memory_order_relaxed);
+            accel_per_raw_y_.store(cur * 0.75 + ratio * 0.25, std::memory_order_relaxed);
+        }
+    }
+
     accel_count_.store(next_seq, std::memory_order_release);
 }
 
@@ -310,7 +331,28 @@ uint64_t RawInputCapture::latest_mouse_f(double& sum_x, double& sum_y, uint64_t*
     const MouseReport& r = rb[seq % kRingSize];
     sum_x = r.sum_xf;
     sum_y = r.sum_yf;
-    if (out_us) *out_us = r.us;
+    uint64_t eff_us = r.us;
+
+    // Bridge fresh 1000Hz IOHID hardware packets that arrived AFTER the last coalesced CGEventTap batch!
+    // Eliminates the 11ms CGEventTap freeze frames observed in 90 FPS burst capture (POST_dx stalling to 0)!
+    if (use_acc) {
+        uint64_t rseq = count_.load(std::memory_order_acquire);
+        if (rseq > 0) {
+            const MouseReport& rr = ring_[rseq % kRingSize];
+            if (rr.us > r.us && (rr.us - r.us) <= 25000ULL) {
+                int64_t anchor_x = last_accel_raw_x_.load(std::memory_order_relaxed);
+                int64_t anchor_y = last_accel_raw_y_.load(std::memory_order_relaxed);
+                int64_t drx = rr.sum_x - anchor_x;
+                int64_t dry = rr.sum_y - anchor_y;
+                if (std::abs(drx) <= 200 && std::abs(dry) <= 200) {
+                    sum_x += double(drx) * accel_per_raw_x_.load(std::memory_order_relaxed);
+                    sum_y += double(dry) * accel_per_raw_y_.load(std::memory_order_relaxed);
+                    eff_us = rr.us;
+                }
+            }
+        }
+    }
+    if (out_us) *out_us = eff_us;
     return seq;
 }
 

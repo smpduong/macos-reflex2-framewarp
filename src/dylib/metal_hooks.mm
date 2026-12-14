@@ -629,6 +629,11 @@ static bool track_drawn_camera(HookState* s, const Axes& drawn_axes,
 
     bool reset = (!s->drawn_track_valid || (now > s->drawn_track_us && (now - s->drawn_track_us) > 250000ULL));
     if (reset) {
+        // On reset (startup / pause-menu return / FI toggle), ALWAYS seed smooth_off from LIVE cur_x/cur_y,
+        // NEVER from historical mouse_at_time_f(now - 20ms) which may still be inside the pause menu!
+        // Fixes the -6.51 deg initial pitch ghost offset observed in burst_20261214_040141 after toggling FI.
+        obs_mx = cur_x;
+        obs_my = cur_y;
         s->drawn_epoch++;
         s->prev_drawn_axes   = drawn_axes;
         s->prev_world_yaw    = wy;
